@@ -44,3 +44,6 @@ paths = { path = "crates/paths", version = "0.2.0" }
 
 [profile.release]
 lto = "thin"
+
+[patch.crates-io]
+winit = { path = "vendor/winit" }

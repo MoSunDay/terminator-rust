@@ -30,5 +30,7 @@ libghostty-vt = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 x11-dl = "2"
 x11rb = { version = "0.13", features = ["randr"] }

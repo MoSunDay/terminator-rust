@@ -1,4 +1,4 @@
-Commit: d0584de719aac52afc1c02384e061a39806eecb0
+Commit: c367a906467497c07e05f722545a878a7cf0a8c1
 
 # 输入法
 
@@ -10,6 +10,7 @@ Commit: d0584de719aac52afc1c02384e061a39806eecb0
 - [render/preedit.rs](../../crates/app/src/render/preedit.rs)：沿用终端字体、单双宽单元格和 egui 组合下划线；先用终端有效背景色绘制不透明底色，再画文字。底色只覆盖组合区域，受面板裁剪限制，不修改终端缓冲。
 - [render/preedit/placement.rs](../../crates/app/src/render/preedit/placement.rs)：纯函数计算下一输入位置及末行滚动预览，原始终端帧保持不变。
 - [input/ime/x11.rs](../../crates/app/src/input/ime/x11.rs)：使用 `x11rb` 读取当前焦点和候选窗尺寸；[popup.rs](../../crates/app/src/input/ime/popup.rs) 计算当前显示器内的避让位置。
+- [input/xim_guard/](../../crates/app/src/input/xim_guard/mod.rs) 与 [vendor/winit](../../vendor/winit/PATCHES.md)：Linux X11 XIM 服务端重启/崩溃防护（`XIfEvent` 死锁解卡 + `winit` `is_fallback`/焦点恢复补丁）。
 - [ui/mod.rs](../../crates/app/src/ui/mod.rs)：重命名编辑器通过 `focus_rename_editor` 获取焦点。
 
 ## 状态和边界
@@ -30,6 +31,8 @@ X11 只使用候选位置矩形的起点，所以报告光标单元格左下角�
 - `render/preedit.rs` 的绘制测试：底色顺序和透明度、单双宽范围、长文本裁剪、清空后无残留。
 - [VT 边界测试](../../crates/vt-pane/src/term/tests.rs) 和 placement 测试：精确行尾、宽字符提前换行、DECAWM 关闭、末行预览与取消；popup 测试覆盖实际高度及负坐标显示器。
 - [e2e-ime.sh](../../scripts/bin/e2e-ime.sh)：Xvfb + dbus + ibus/libpinyin 真 XIM 输入，覆盖遮挡与取消恢复的像素检查、提交、重命名及英文切换。使用独立 HOME、D-Bus 和可见的原生面板；M3c 验证延迟回显，M3d 验证隐藏/换行/底部/缩放，M3e 验证精确行尾/宽字符/末行的像素保留、取消和实际提交。`--bundle DIRECTORY` 直接验收发布包二进制。任何失败使整套非零退出；裸 Xvfb 不能验证组合输入。
+- [e2e-ime-ior.sh](../../scripts/bin/e2e-ime-ior.sh)：Xvfb + 私有 dbus + fcitx5 + ior 静态 addon 的真 XIM 链路；S2 确认 ior 激活，I1 组合被吞且 fcitx5 候选面板映射（ior 用 panel preedit，不画客户端预编辑），I2 空格提交 你好 到 PTY，I3 Shift 切 ASCII 直通，I4 退出与持久化。`--bundle DIRECTORY` 直接验收发布包二进制；fixture 见 [setup-fcitx.sh](../../scripts/tests/ime/setup-fcitx.sh)。
+- [e2e-ime-xim-restart.sh](../../scripts/bin/e2e-ime-xim-restart.sh)：XIM 服务端崩溃/重启韧性回归（R1 10 轮焦点风暴 + `kill -9 fcitx5`、R2 进程短暂暂停下的快速 `fcitx5 --replace` + 连续两次 replace 校验 `frontend:xim` 且 `focus:1`、R3 不切窗直接组合提交 你好、R4 存活与退出）；`--bundle DIRECTORY` 可测发布包。
 - XIM spot 陷阱（2026-10-12，本机实测）：libX11 在 preedit callback
   风格（winit 协商的正是这种）下 IGNORE `XNSpotLocation`
   （freedesktop bug 1580，winit `ime/context.rs` 源码注释自述），
@@ -70,16 +73,9 @@ X11 只使用候选位置矩形的起点，所以报告光标单元格左下角�
   一个 Update 会重新闩上。`WindowUi.ime_pos` + drop_moved_preedit 兜底
   “程序移走了光标”类陈旧预编辑；screen.rs 必须先清后读 text/composing
   （同帧生效，不留一帧陈旧 preview）。
-- XIM 服务端生命周期陷阱（2026-11-01，实机 fcitx5 5.1.7+rime）：fcitx5
-  在应用启动后被重启（本机单日出现 4 个 fcitx5 PID；更早一次是 xim
-  addon 被运行时 unload），已运行实例的 XIC 永久失联——winit 的
-  destroy 回调置 is_destroyed 后 `set_ime_allowed` 早退，
-  instantiate-callback 恢复不会为既有窗口重建 IC，egui-winit 每帧的
-  ime 输出从此静默无效。症状：只有本应用的旧窗口无候选无预编辑，
-  新起实例一切正常（实测 IC 注册 + rime 提交上屏）。判别：
-  `gdbus call --session -d org.fcitx.Fcitx5 -o /controller -m
-  org.fcitx.Fcitx.Controller1.DebugInfo` 中没有本程序的
-  `frontend:xim` 条目；xterm 对照可证服务端健康。处置：重启应用
-  （`terminator-ctl migrate` 可先把 tab 迁去新实例再退出旧的）。
-  应用层无法自愈（winit 无公开重建 API），治本需上游修复。
-- [测试索引](../e2e-suites.md)；[已实测能力](../verified-end-to-end.md)。原生窗口实测覆盖 IBus；Fcitx 已有实机运行证据（2026-11-01，IC 注册 + 提交上屏），像素级 e2e 仍仅 IBus。macOS 原生候选窗仍需实机验证，Linux XIM 与交叉编译不能代替。
+- XIM 服务端生命周期陷阱与永久修复（2026-11-01 首见；2026-12-06 分析 winit 0.30.13；2026-12-09 实机复现并彻底修复）：
+  1. **libX11 `XIfEvent` 永久死锁**：XIM 服务端退出/重启销毁通信窗后，若 `DestroyNotify` 经 `XFilterEvent` 处理前触发了 `XSetICFocus`/`XUnsetICFocus`/`XSetICValues` 等同步 XIM 调用，libX11 `_XimXRead` 会进入 `XIfEvent(dpy, &ev, _XimXCheckIfEvent, im)` 无限 `poll(nfds=1, timeout=-1)`（不匹配 `DestroyNotify`、不检查 `BadWindow`、持有 `LockDisplay` 同时拖死 Vulkan WSI 渲染线程）。修复：双层防护——[vendor/winit](../../vendor/winit/PATCHES.md) 在同步 XIM 调用前 `drain_server_destroy_events` 抢先派发队列中外部窗口的 `DestroyNotify`；[xim_guard](../../crates/app/src/input/xim_guard/mod.rs) 兜底 TOCTOU 竞态（通过 `register_xlib_error_hook` 拦截死对端 `BadWindow` 避免 `winit` panic，独立 `x11rb` 监控线程空闲 0% CPU 监听 XIM owner `DestroyNotify` 与 `XIM_SERVERS`，确认主线程持续卡在 `poll(1, -1)` 后向本应用主窗发 `ClientMessage(_XIM_PROTOCOL, format=32, [0, _XIM_PROTOCOL, ...])`，令 `_XimXRead` 查空 property 返回 `False` 干净退出 `XIfEvent`）。
+  2. **winit 0.30.13 `is_fallback=true` 永久掉线与重启后 `focus:0`**：旧 `xim_destroy_callback` 先 `set_instantiate_callback` 再 `replace_im` 并无条件写死 `is_fallback=true`（新服务端已就绪时同步触发 instantiate 并反注册，随后被覆盖为 `is_fallback=true`，导致下一次重启跳过恢复永久掉线，即 2026-12-06 实机“卡死态”）；且 `replace_im` 重建 IC 后未重聚焦。修复：[vendor/winit](../../vendor/winit/PATCHES.md) 改为先 `replace_im` 并仅在 `is_fallback`/失败时注册 instantiate、`xim_instantiate_callback` 仅在 `!is_fallback` 时反注册、追踪 `focused_window` 并在 `replace_im` 后立即 `XSetICFocus` 恢复 `focus:1`、事件处理中的 `focus`/`unfocus`/`remove_context` 改警告不 `.expect()` panic。
+  3. 判别命令仍为 `gdbus call --session -d org.fcitx.Fcitx5 -o /controller -m org.fcitx.Fcitx.Controller1.DebugInfo`；回归验证见 [e2e-ime-xim-restart.sh](../../scripts/bin/e2e-ime-xim-restart.sh)（R1–R4）。
+- fcitx5 + ior（2026-12-06 实测，e2e-ime-ior.sh 在 debug 与发布包二进制上全绿）：ior 是 `Category=Input Method` 的静态 addon（`/usr/share/fcitx5/inputmethod/ior.conf`），引擎数据在 `/usr/share/fcitx5/ior/`；fcitx5 只从 profile 组加载它——profile 不含 ior 时 `SetCurrentIM ior` 静默无效，且窗口创建 IC 前 `CurrentInputMethod` 返回空。ior 用 panel preedit（`panel.setPreedit`），终端侧不画客户端预编辑；提交经 fcitx5 XIM 的 compound-text 编码（client encoding index 0）下发，winit `lookup_utf8` 正常解码为 UTF-8。ASCII 模式由 ior 在 Shift 按下时切换（fcitx5 不吞 Shift）。
+- [测试索引](../e2e-suites.md)；[已实测能力](../verified-end-to-end.md)。原生窗口实测覆盖 IBus；Fcitx 已有实机运行证据（2026-11-01，IC 注册 + 提交上屏），ior 经 fcitx5 的真 XIM 链路已由 e2e-ime-ior.sh 覆盖（2026-12-06，debug 与发布包二进制全绿）；像素级 e2e 仍仅 IBus。macOS 原生候选窗仍需实机验证，Linux XIM 与交叉编译不能代替。

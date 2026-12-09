@@ -1,4 +1,4 @@
-Commit: d0584de719aac52afc1c02384e061a39806eecb0
+Commit: c367a906467497c07e05f722545a878a7cf0a8c1
 
 # e2e 套件覆盖索引 / e2e suites - coverage index
 
@@ -76,6 +76,14 @@ Commit: d0584de719aac52afc1c02384e061a39806eecb0
   M1 组合被吞、M2 preedit 墨迹、M3 空格上屏 汉字、M3b 预编辑遮挡旧字与 Esc 恢复、M4 tab 改名第一个键、
   M3c 延迟回显、M3d 可见原生候选窗在隐藏光标/换行/底部/缩放时的位置、M3e 精确行尾/宽字符/末行取消与提交，
   M5 面板改名 + 编辑器关闭后首个键、M6 Shift 切英文直通、M7 退出；`--bundle DIRECTORY` 可测试发布包
+- ior IME e2e（`e2e-ime-ior.sh`）：真 XIM 链路（Xvfb + 私有 dbus + fcitx5 +
+  ior 静态 addon）；S2 ior 激活、I1 组合被吞且 fcitx5 候选面板映射、
+  I2 空格上屏 你好、I3 Shift 切 ASCII 直通、I4 退出；`--bundle DIRECTORY`
+  可测试发布包。需本机安装 fcitx5 与 ior（`/usr/share/fcitx5/ior/`）。
+- XIM 重启韧性 e2e（`e2e-ime-xim-restart.sh`）：R1 10 轮焦点风暴 + `kill -9 fcitx5`
+  （防 libX11 `XIfEvent` 死锁与 `BadWindow` panic）、R2 暂停期快速 `--replace` + 连续
+  两次 replace 校验 `frontend:xim` 且 `focus:1`、R3 不切窗直接组合上屏 你好、R4 退出；
+  `--bundle DIRECTORY` 可测试发布包。
 - opencoder exit e2e（`e2e-oc-exit.sh`）：真 opencoder 二进制；Ctrl+D /
   Ctrl+C 退出后 pane 自动关闭、非最后一个 pane 的 Ctrl+Shift+W 不退出
 - cjk font e2e（`e2e-cjk.sh`）：两套内嵌字体 cmap 覆盖 + 真实汉字墨迹
@@ -203,6 +211,24 @@ Commit: d0584de719aac52afc1c02384e061a39806eecb0
   locale-gen zh_CN.UTF-8 - XIM locale negotiation needs it; libX11 >= 1.8.2
   is required for spot updates. `--bundle DIRECTORY` skips compilation and
   tests that extracted release. Helpers: `scripts/tests/ime/`).
+- ior IME e2e: `scripts/bin/e2e-ime-ior.sh` (REAL XIM chain: Xvfb + a
+  private dbus session + fcitx5 --replace + the ior static Input Method
+  addon; the fixture writes an isolated profile with ior as DefaultIM so
+  the engine is active from the first frame; S1 shell liveness via ctl,
+  S2 CurrentInputMethod == ior, I1 composing 'nihao' never reaches the
+  pty AND the fcitx5 candidate panel is mapped (ior draws panel preedit),
+  I2 space commits 你好 into the pty with no raw latin leak, I3 bare
+  Shift_L toggles ior to ASCII and an ASCII marker passes through, I4
+  liveness + Ctrl+Shift+Q quit + state persisted. Needs fcitx5 and the
+  ior addon + dictionary installed locally; `--bundle DIRECTORY` tests a
+  packed release. Fixture: `scripts/tests/ime/setup-fcitx.sh`).
+- XIM restart resilience e2e: `scripts/bin/e2e-ime-xim-restart.sh` (reuses
+  `scripts/tests/ime/setup-fcitx.sh`; R1 10 rounds of XSetInputFocus storm
+  + `kill -9 fcitx5` asserting liveness, IPC <2s, and XIM reconnect; R2
+  SIGSTOP-paused fast `fcitx5 --replace` + two more replaces asserting
+  `frontend:xim` AND `focus:1` every round; R3 post-restart `nihao`+Space
+  commits 你好 without re-focusing the window; R4 liveness + Ctrl+Shift+Q;
+  `--bundle DIRECTORY` tests a packed release).
 - opencoder exit e2e: `scripts/bin/e2e-oc-exit.sh` (Xvfb + REAL
   /root/opencoder binary; OC_BIN override; SHELL wrapper that `exec`s the
   binary so pane pid == opencoder pid -> `kill -0` is exit ground truth; dummy

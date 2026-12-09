@@ -1,4 +1,4 @@
-Commit: d0584de719aac52afc1c02384e061a39806eecb0
+Commit: c367a906467497c07e05f722545a878a7cf0a8c1
 
 # Verified end-to-end (final state)
 
@@ -8,8 +8,9 @@ only when the matching script exists and passed.
 
 Previously verified UI suites (ui-style, mouse-key, windows W1-W10, window-controls
 R1-R6/S1-S5, ipc-oc, notice N1-N9, cjk, oc-exit, ime M1-M7, migrate M1-M5).
-Current checks pass for cjk, mouse-key and the expanded IME suite on both
-debug binaries and the packed Linux release, using libX11 1.8.12;
+Current checks pass for cjk, mouse-key and the expanded IME suite (IBus
+and the fcitx5+ior chain) on both debug binaries and the packed Linux
+release, using libX11 1.8.12;
 per-script coverage in [agents/e2e-suites.md](e2e-suites.md); Xvfb
 scripts export TERMINATOR_OPAQUE=1; live-verified
 on a graphical desktop (2 X windows, per-window typing
@@ -64,7 +65,16 @@ black, ctl list/capture; remote px differ only via wallpaper blend).
   commit follows the previewed wrap (M3e).
   macOS native panel remains unverified. Fcitx has real-machine runtime
   evidence (2026-11-01, XIM IC registration + commit-to-screen on live
-  fcitx5), but pixel-level e2e coverage remains IBus-only.
+  fcitx5), ior through fcitx5 is e2e-covered by
+  `e2e-ime-ior.sh` (composition swallowed, panel preedit, 你好 commit,
+  Shift-to-ASCII; green on debug AND the packed Linux release), and XIM
+  server crash/restart resilience is e2e-covered by
+  `e2e-ime-xim-restart.sh` (2026-12-09: R1 10x focus-storm + `kill -9 fcitx5`,
+  R2 SIGSTOP-paused fast `fcitx5 --replace` + two more replaces preserving
+  `frontend:xim` and `focus:1`, R3 post-restart 你好 commit without re-focusing,
+  R4 clean quit; green on debug AND the packed Linux release, with
+  `verify-release.sh` S1 idle 0.0%/0 frames and `e2e-ime.sh` M1–M7 green).
+  Pixel-level e2e coverage remains IBus-only.
   2026-10-12 re-run on libX11 1.7.5 exposed a real gap the 1.8.12 box
   hid: under preedit callbacks libX11 ignores XNSpotLocation (bug
   1580) so the ibus panel parked bottom-left in BOTH old and new

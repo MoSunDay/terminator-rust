@@ -113,7 +113,16 @@ Run: `cargo run -p app` (binary `terminator-rust`).
 Linux X11 requires an active XIM service (`XMODIFIERS=@im=ibus` or
 `@im=fcitx`) and libX11 1.8.2 or newer for candidate position updates.
 The IME test runs its own Xvfb, D-Bus session and visible IBus panel:
-`scripts/bin/e2e-ime.sh`.
+`scripts/bin/e2e-ime.sh`. ior works through fcitx5 as a static Input
+Method addon; `scripts/bin/e2e-ime-ior.sh` drives the real fcitx5 + ior
+XIM chain (composition swallowed, panel preedit, space commits 你好, bare
+Shift toggles ASCII) and takes `--bundle DIRECTORY` for a packed release.
+
+A running app automatically recovers its XIM input context and focus
+after an `ibus`/`fcitx5` crash or `--replace` restart, guarded against
+libX11's `XIfEvent` deadlock (`scripts/bin/e2e-ime-xim-restart.sh`). If
+you ever want to move live tabs to a fresh instance, `terminator-ctl
+migrate` moves them across sockets.
 
 Preedit follows the next insertion position, including pending line wraps
 and wide characters at the right edge. At the last row, a temporary display

@@ -49,6 +49,7 @@ struct Terminator {
 
 impl Terminator {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        input::xim_guard::attach_window(cc);
         ui::fonts::install(&cc.egui_ctx);
         // The adapter is only known after eframe created it. A software
         // rasterizer gets a lower default CPU budget (an explicit env
@@ -283,6 +284,7 @@ fn launch_state(path: &std::path::Path) -> AppState {
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    input::xim_guard::install();
     // The effective governor + adapter lines are logged in Terminator::new:
     // the adapter (and therefore the software-budget default) is only known
     // after eframe has created it.
