@@ -10,7 +10,7 @@
 #   terminator-rust-<version>-<triple>.tar.gz.sha256   sidecar checksum
 #
 # Contents: bin/terminator-rust + bin/terminator-ctl + bin/terminator-session, README.md,
-# LICENSE-* when present, hicolor icon tree (Linux) or the .icns bundle
+# LICENSE-MIT when present, hicolor icon tree (Linux) or the .icns bundle
 # (macOS). The archive is deterministic (sorted names, epoch mtime,
 # zeroed owner, gzip -n) so identical inputs pack byte-identically -
 # GNU tar is required (bsdtar lacks the flags; on macOS brew install
@@ -78,7 +78,7 @@ install -m 0755 target/release/terminator-rust "$STAGE/bin/terminator-rust"
 install -m 0755 target/release/terminator-ctl "$STAGE/bin/terminator-ctl"
 install -m 0755 target/release/terminator-session "$STAGE/bin/terminator-session"
 install -m 0644 README.md "$STAGE/README.md"
-for f in LICENSE-MIT LICENSE-APACHE; do
+for f in LICENSE-MIT; do
     [ -f "$f" ] && install -m 0644 "$f" "$STAGE/$f"
 done
 
