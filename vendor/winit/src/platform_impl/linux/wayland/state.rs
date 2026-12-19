@@ -23,6 +23,7 @@ use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
@@ -380,19 +381,16 @@ impl CompositorHandler for WinitState {
             None => return,
         };
 
-        // In case we have a redraw requested we must indicate the wake up.
-        if self
-            .window_requests
-            .get_mut()
-            .get(&window_id)
-            .unwrap()
-            .redraw_requested
-            .load(Ordering::Relaxed)
-        {
+        let was_occluded = window.lock().unwrap().frame_callback_received();
+        let req = self.window_requests.get_mut().get(&window_id).unwrap();
+        if was_occluded {
+            self.events_sink.push_window_event(WindowEvent::Occluded(false), window_id);
+            req.redraw_requested.store(true, Ordering::Relaxed);
+            self.dispatched_events = true;
+        } else if req.redraw_requested.load(Ordering::Relaxed) {
+            // In case we have a redraw requested we must indicate the wake up.
             self.dispatched_events = true;
         }
-
-        window.lock().unwrap().frame_callback_received();
     }
 }
 

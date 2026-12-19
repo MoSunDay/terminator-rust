@@ -21,7 +21,7 @@
 //! zero-delay double pass).
 //!
 //! The adaptive CPU budget sits ON TOP of that floor
-//! (`TERMINATOR_CPU_TARGET_PCT`, default 1.0, `0` = off): it raises the
+//! (`TERMINATOR_CPU_TARGET_PCT`, default 0.6, `0` = off): it raises the
 //! output floor until one measured pass fits the target share of a core
 //! (`render::frame_cpu` + `cadence::budgeted_floor`). An EXPLICIT
 //! `TERMINATOR_FRAME_FLOOR_MS` (including `0`) disables the governor so
@@ -40,7 +40,11 @@ pub const DEFAULT_FLOOR_MS: u64 = 16;
 /// stall visibly (>=1s per frame) and is treated as a typo.
 pub const MAX_FLOOR_MS: u64 = 1000;
 /// Default CPU budget for output-driven frames (% of one core).
-pub const DEFAULT_CPU_TARGET_PCT: f32 = 1.0;
+/// Set to 0.6% so closed-loop steady-state whole-process CPU (main, pty-reader,
+/// and GPU driver submit) stays strictly under 1.0% of one core with headroom
+/// for jiffy quantization and 1Hz blink edges, while interactive input keeps
+/// 60/30fps via the 900ms latch in `render::frame_cpu`.
+pub const DEFAULT_CPU_TARGET_PCT: f32 = 0.6;
 /// Lower default on software rasterizers (llvmpipe / SwiftShader / WARP):
 /// one frame costs tens of milliseconds there, so a 1% budget would leave
 /// only a few frames per second anyway and would still burn a large share

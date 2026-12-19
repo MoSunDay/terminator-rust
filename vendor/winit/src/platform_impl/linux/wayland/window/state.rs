@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::HashSet;
 use tracing::{info, warn};
@@ -51,6 +51,11 @@ pub type WinitFrame = sctk::shell::xdg::fallback_frame::FallbackFrame<WinitState
 
 // Minimum window inner size.
 const MIN_WINDOW_SIZE: LogicalSize<u32> = LogicalSize::new(2, 1);
+
+/// How long an unanswered `wl_surface.frame` callback may block a pending
+/// redraw before treating the surface as occluded (compositor withholding
+/// frame callbacks for a hidden / minimized / off-workspace window).
+pub(crate) const FRAME_CALLBACK_OCCLUDED_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The state of the window which is being updated from the [`WinitState`].
 pub struct WindowState {
@@ -141,6 +146,13 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// When the currently in-flight `wl_surface.frame` callback was requested.
+    frame_callback_requested_at: Option<Instant>,
+
+    /// True once an unanswered `wl_surface.frame` callback timed out while a
+    /// redraw was pending and `WindowEvent::Occluded(true)` has been emitted.
+    frame_callback_occluded: bool,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
@@ -196,6 +208,8 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            frame_callback_requested_at: None,
+            frame_callback_occluded: false,
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -240,13 +254,18 @@ impl WindowState {
     }
 
     /// The frame callback was received, but not yet sent to the user.
-    pub fn frame_callback_received(&mut self) {
+    /// Returns `true` if the window had been marked occluded waiting for it.
+    pub fn frame_callback_received(&mut self) -> bool {
         self.frame_callback_state = FrameCallbackState::Received;
+        self.frame_callback_requested_at = None;
+        std::mem::replace(&mut self.frame_callback_occluded, false)
     }
 
     /// Reset the frame callbacks state.
     pub fn frame_callback_reset(&mut self) {
         self.frame_callback_state = FrameCallbackState::None;
+        self.frame_callback_requested_at = None;
+        self.frame_callback_occluded = false;
     }
 
     /// Request a frame callback if we don't have one for this window in flight.
@@ -255,9 +274,40 @@ impl WindowState {
         match self.frame_callback_state {
             FrameCallbackState::None | FrameCallbackState::Received => {
                 self.frame_callback_state = FrameCallbackState::Requested;
+                self.frame_callback_requested_at = Some(Instant::now());
+                self.frame_callback_occluded = false;
                 surface.frame(&self.queue_handle, surface.clone());
             },
             FrameCallbackState::Requested => (),
+        }
+    }
+
+    /// Whether this window is currently marked occluded because its in-flight
+    /// `wl_surface.frame` callback timed out.
+    pub fn is_frame_callback_occluded(&self) -> bool {
+        self.frame_callback_occluded
+    }
+
+    /// Deadline at which an unanswered `wl_surface.frame` callback transitions
+    /// this window into occluded state (`None` unless waiting non-occluded).
+    pub fn frame_callback_occlude_deadline(&self) -> Option<Instant> {
+        if self.frame_callback_state == FrameCallbackState::Requested
+            && !self.frame_callback_occluded
+        {
+            self.frame_callback_requested_at.map(|t| t + FRAME_CALLBACK_OCCLUDED_TIMEOUT)
+        } else {
+            None
+        }
+    }
+
+    /// Transition into occluded state once `frame_callback_occlude_deadline`
+    /// has passed. Returns `true` on the false -> true edge.
+    pub fn mark_frame_callback_occluded(&mut self, now: Instant) -> bool {
+        if self.frame_callback_occlude_deadline().is_some_and(|deadline| now >= deadline) {
+            self.frame_callback_occluded = true;
+            true
+        } else {
+            false
         }
     }
 

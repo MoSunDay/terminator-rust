@@ -49,13 +49,22 @@ impl BakeKey {
 /// later frame has a different (smaller) clip. Only textures present in
 /// the input appear in the output; empty meshes are dropped.
 pub fn bake(pixels_per_point: f32, key: BakeKey, shapes: Vec<Shape>) -> Vec<Arc<Mesh>> {
+    if shapes.is_empty() {
+        return Vec::new();
+    }
     let mut tess = Tessellator::new(pixels_per_point, key.options, key.atlas_size, Vec::new());
     tess.set_clip_rect(Rect::EVERYTHING);
-    let mut out: Vec<Mesh> = Vec::new();
+    let hint = shapes.len();
+    let mut out: Vec<Mesh> = Vec::with_capacity(1);
     for shape in shapes {
         let texture = shape.texture_id();
         if out.last().is_none_or(|m| m.texture_id != texture) {
-            out.push(Mesh::with_texture(texture));
+            let mut m = Mesh::with_texture(texture);
+            if out.is_empty() {
+                m.vertices.reserve(hint * 4);
+                m.indices.reserve(hint * 6);
+            }
+            out.push(m);
         }
         if let Some(mesh) = out.last_mut() {
             tess.tessellate_shape(shape, mesh);

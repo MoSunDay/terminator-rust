@@ -615,8 +615,21 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
         // refreshes inside a pass). request_root_after also clamps the
         // pty/IPC wake paths while hidden.
         cadence::request_root_after(&ctx, cadence::HIDDEN_HEARTBEAT);
-    } else if let Some(wait) = cadence::next_deadline(Instant::now(), frame_time, sess, needs) {
-        cadence::request_root_after(&ctx, cadence::wake_delay(wait));
+    } else {
+        let visual_floor = cadence::visual_deadline_floor(
+            crate::render::stats::governor_enabled(),
+            crate::render::frame_cpu::ema_us(),
+            crate::render::stats::cpu_target_pct(),
+            crate::render::frame_cpu::interaction_age(),
+        );
+        if let Some(wait) =
+            cadence::next_deadline_paced(Instant::now(), frame_time, sess, needs, visual_floor)
+        {
+            let predicted = std::time::Duration::from_micros(
+                crate::render::stats::predicted_dt_us(ctx.input(|i| i.predicted_dt)),
+            );
+            cadence::request_root_after(&ctx, cadence::deadline_wake(wait, predicted));
+        }
     }
 }
 

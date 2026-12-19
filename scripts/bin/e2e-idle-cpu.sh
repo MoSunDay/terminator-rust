@@ -186,7 +186,7 @@ export TERMINATOR_FRAME_STATS=1
 # S7 must be composition-free: a stray XIM server (a shared box's ibus
 # --xim) would eat the ASCII rename keys into a preedit instead.
 unset XMODIFIERS || true
-step "app=$APP ctl=$CTL display=$DISPLAY_N floor=${TERMINATOR_FRAME_FLOOR_MS:-auto(16ms base)} cpu_target=${TERMINATOR_CPU_TARGET_PCT:-auto(hw 1.0 / software 0.3)}% backend=$IDLE_GPU_BACKEND"
+step "app=$APP ctl=$CTL display=$DISPLAY_N floor=${TERMINATOR_FRAME_FLOOR_MS:-auto(16ms base)} cpu_target=${TERMINATOR_CPU_TARGET_PCT:-auto(hw 0.6 / software 0.3)}% backend=$IDLE_GPU_BACKEND"
 
 GPU_ENV=()
 if [ "$IDLE_GPU_BACKEND" != "native" ] && [ -n "$IDLE_GPU_BACKEND" ]; then

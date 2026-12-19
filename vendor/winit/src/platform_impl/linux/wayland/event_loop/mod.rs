@@ -257,22 +257,73 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
-    pub fn poll_events_with_timeout<F>(&mut self, mut timeout: Option<Duration>, mut callback: F)
+    /// When `ControlFlow::Poll` is active solely because every window with a
+    /// pending redraw is throttled on an in-flight `wl_surface.frame` callback
+    /// (and no other events are queued), return the earliest occlusion deadline
+    /// so `calloop` sleeps until either `wl_callback::done` arrives or the
+    /// deadline expires instead of busy-spinning at 100% CPU.
+    fn blocked_frame_callback_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if self.control_flow() != ControlFlow::Poll {
+            return None;
+        }
+        if !self.pending_user_events.borrow().is_empty() {
+            return None;
+        }
+        self.with_state(|state| {
+            if !state.window_compositor_updates.is_empty()
+                || !state.events_sink.is_empty()
+                || !state.window_events_sink.lock().unwrap().is_empty()
+            {
+                return None;
+            }
+            let mut earliest: Option<Instant> = None;
+            let window_requests = state.window_requests.get_mut();
+            let windows = state.windows.get_mut();
+            for (window_id, req) in window_requests.iter() {
+                if req.closed.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if !req.redraw_requested.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(window) = windows.get(window_id) else {
+                    return None;
+                };
+                let window = window.lock().unwrap();
+                let deadline = window.frame_callback_occlude_deadline()?;
+                if now >= deadline {
+                    return None;
+                }
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(deadline),
+                    None => deadline,
+                });
+            }
+            earliest
+        })
+    }
+
+    pub fn poll_events_with_timeout<F>(&mut self, caller_timeout: Option<Duration>, mut callback: F)
     where
         F: FnMut(Event<T>, &RootActiveEventLoop),
     {
         let cause = loop {
             let start = Instant::now();
+            let blocked_deadline = self.blocked_frame_callback_deadline(start);
 
-            timeout = {
-                let control_flow_timeout = match self.control_flow() {
-                    ControlFlow::Wait => None,
-                    ControlFlow::Poll => Some(Duration::ZERO),
-                    ControlFlow::WaitUntil(wait_deadline) => {
-                        Some(wait_deadline.saturating_duration_since(start))
-                    },
+            let timeout = {
+                let control_flow_timeout = if let Some(deadline) = blocked_deadline {
+                    Some(deadline.saturating_duration_since(start))
+                } else {
+                    match self.control_flow() {
+                        ControlFlow::Wait => None,
+                        ControlFlow::Poll => Some(Duration::ZERO),
+                        ControlFlow::WaitUntil(wait_deadline) => {
+                            Some(wait_deadline.saturating_duration_since(start))
+                        },
+                    }
                 };
-                min_timeout(control_flow_timeout, timeout)
+                min_timeout(control_flow_timeout, caller_timeout)
             };
 
             // NOTE Ideally we should flush as the last thing we do before polling
@@ -297,6 +348,19 @@ impl<T: 'static> EventLoop<T> {
                 let exit_code = error.raw_os_error().unwrap_or(1);
                 self.set_exit_code(exit_code);
                 return;
+            }
+
+            if blocked_deadline.is_some()
+                && caller_timeout.is_none()
+                && self.blocked_frame_callback_deadline(Instant::now()).is_some()
+            {
+                // Still blocked solely on the in-flight frame callback (e.g. only
+                // the drained awakener ping or an unrelated Wayland message woke
+                // calloop): keep sleeping instead of spinning single_iteration.
+                self.with_state(|state| {
+                    state.dispatched_events = false;
+                });
+                continue;
             }
 
             // NB: `StartCause::Init` is handled as a special case and doesn't need
@@ -471,32 +535,58 @@ impl<T: 'static> EventLoop<T> {
             window_ids.extend(state.window_requests.get_mut().keys());
         });
 
+        let now = Instant::now();
         for window_id in window_ids.iter() {
-            let event = self.with_state(|state| {
+            let (occluded_now, event) = self.with_state(|state| {
                 let window_requests = state.window_requests.get_mut();
                 if window_requests.get(window_id).unwrap().take_closed() {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
-                    return Some(WindowEvent::Destroyed);
+                    return (false, Some(WindowEvent::Destroyed));
                 }
 
                 let mut window =
                     state.windows.get_mut().get_mut(window_id).unwrap().lock().unwrap();
+                let req = window_requests.get(window_id).unwrap();
 
+                let mut occluded_now = false;
                 if window.frame_callback_state() == FrameCallbackState::Requested {
-                    return None;
+                    if !window.is_frame_callback_occluded() {
+                        if req.redraw_requested.load(Ordering::Relaxed)
+                            && window.mark_frame_callback_occluded(now)
+                        {
+                            occluded_now = true;
+                        } else {
+                            return (false, None);
+                        }
+                    }
+                    // Surface is occluded (compositor withholding wl_surface.frame):
+                    // keep `FrameCallbackState::Requested` so the pending callback
+                    // still un-occludes on restore, while delivering RedrawRequested
+                    // so eframe runs logic-only passes (IPC/PTY draining, no GPU paint).
+                    let redraw_requested = req.take_redraw_requested();
+                    return (occluded_now, redraw_requested.then_some(WindowEvent::RedrawRequested));
                 }
 
                 // Reset the frame callbacks state.
                 window.frame_callback_reset();
-                let mut redraw_requested =
-                    window_requests.get(window_id).unwrap().take_redraw_requested();
+                let mut redraw_requested = req.take_redraw_requested();
 
                 // Redraw the frame while at it.
                 redraw_requested |= window.refresh_frame();
 
-                redraw_requested.then_some(WindowEvent::RedrawRequested)
+                (false, redraw_requested.then_some(WindowEvent::RedrawRequested))
             });
+
+            if occluded_now {
+                callback(
+                    Event::WindowEvent {
+                        window_id: crate::window::WindowId(*window_id),
+                        event: WindowEvent::Occluded(true),
+                    },
+                    &self.window_target,
+                );
+            }
 
             if let Some(event) = event {
                 callback(

@@ -151,13 +151,23 @@ pub(crate) fn bg_runs(
     let mut out: Vec<BgRun> = Vec::new();
     let mut prev: Vec<usize> = Vec::new();
     for y in 0..fr.rows {
-        let colors = match fr.cells.get(y as usize) {
-            Some(row) => row_colors(row, fr.cols, default_fg, sel_bg)
-                .into_iter()
-                .map(|c| c.map(|c| with_opacity(c, fill_alpha)))
-                .collect::<Vec<_>>(),
-            None => vec![None; fr.cols as usize],
+        let Some(row) = fr.cells.get(y as usize) else {
+            prev.clear();
+            continue;
         };
+        // Fast path: plain default-background rows emit no runs and break
+        // any vertical merge above, avoiding per-row allocations and scans.
+        if !row
+            .iter()
+            .any(|cd| cd.selected || cd.inverse || cd.bg.is_some())
+        {
+            prev.clear();
+            continue;
+        }
+        let mut colors = row_colors(row, fr.cols, default_fg, sel_bg);
+        for c in colors.iter_mut().flatten() {
+            *c = with_opacity(*c, fill_alpha);
+        }
         prev = merge_row(&mut out, &prev, y, &colors);
     }
     out

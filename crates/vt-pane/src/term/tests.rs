@@ -252,9 +252,9 @@ fn forced_full_rebuild_replaces_every_cached_cell() {
     term.vt_write(b"\x1b[1;1HX");
     snapshot_into(&mut term, &mut iters, &mut frame, true);
     assert_eq!(frame.cells[0][0].text, "X");
-    for y in 2..5 {
-        assert_eq!(frame.cells[y][0].text, format!("{y}"), "sentinel survived");
-        assert!(!frame.cells[y][0].bold);
+    for (y, row) in frame.cells.iter().enumerate().take(5).skip(2) {
+        assert_eq!(row[0].text, format!("{y}"), "sentinel survived");
+        assert!(!row[0].bold);
     }
 }
 

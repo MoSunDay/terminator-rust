@@ -196,12 +196,11 @@ pub(crate) fn row_shapes(
     let bg_ink = Color32::from_rgb(bg.r(), bg.g(), bg.b());
     let default_fg = to_c32(vt_rgb(fr.default_fg));
     let sel_opaque = to_c32(a.pal.selection_background);
-    let font = FontId::monospace(a.font_size);
-    let wide_font = FontId::monospace(cell.wide_size);
-    let mut out: Vec<egui::Shape> = Vec::new();
     let Some(row) = fr.cells.get(y) else {
-        return out;
+        return Vec::new();
     };
+    let mut out: Vec<egui::Shape> = Vec::with_capacity(row.len());
+    let ink_epoch = super::ink::epoch(ctx);
     let mut skip_tail = false;
     for (x, cd) in row.iter().enumerate() {
         if skip_tail {
@@ -228,30 +227,31 @@ pub(crate) fn row_shapes(
             base_fg
         };
         let ink_visible = !cd.invisible && (!cd.blink || a.blink_on) && hole != Some(ux);
-        if ink_visible && !cd.text.is_empty() {
+        if ink_visible && !cd.text.is_empty() && cd.text != " " {
             // Wide cells paint at the scaled size so the glyph fills
             // exactly the two-cell span; narrow cells are unchanged.
-            let cell_font = if cd.wide { &wide_font } else { &font };
-            if let Some(shape) = super::ink::shape(
-                ctx,
-                Pos2::new(r.min.x, r.center().y),
-                cd.text.as_str(),
-                cell_font.clone(),
-                fg,
-                cd.italic,
-            ) {
-                out.push(shape);
-            }
-            if cd.bold {
-                if let Some(shape) = super::ink::shape(
-                    ctx,
-                    Pos2::new(r.min.x + 0.5, r.center().y),
-                    cd.text.as_str(),
-                    cell_font.clone(),
-                    fg,
-                    cd.italic,
-                ) {
-                    out.push(shape);
+            let cell_size = if cd.wide { cell.wide_size } else { a.font_size };
+            if let Some(galley) =
+                super::ink::galley(ctx, ink_epoch, cd.text.as_str(), cell_size, cd.italic)
+            {
+                let cy = r.center().y;
+                if cd.bold {
+                    out.push(super::ink::shape_from_galley(
+                        Pos2::new(r.min.x, cy),
+                        galley.clone(),
+                        fg,
+                    ));
+                    out.push(super::ink::shape_from_galley(
+                        Pos2::new(r.min.x + 0.5, cy),
+                        galley,
+                        fg,
+                    ));
+                } else {
+                    out.push(super::ink::shape_from_galley(
+                        Pos2::new(r.min.x, cy),
+                        galley,
+                        fg,
+                    ));
                 }
             }
         }
@@ -329,7 +329,7 @@ pub(crate) fn cursor_shapes(ctx: &egui::Context, rect: Rect, a: &DrawArgs<'_>) -
         base_fg
     };
     let ink_visible = !cd.invisible && (!cd.blink || a.blink_on);
-    if ink_visible && !cd.text.is_empty() {
+    if ink_visible && !cd.text.is_empty() && cd.text != " " {
         // Cursor-block glyph ink: the cell's own effective bg at full
         // alpha (contrast on colored cells), else the pane bg color - a
         // semi-transparent fill would hide it on glass. With the block
@@ -340,29 +340,29 @@ pub(crate) fn cursor_shapes(ctx: &egui::Context, rect: Rect, a: &DrawArgs<'_>) -
         } else {
             fg
         };
-        let font = FontId::monospace(a.font_size);
-        let wide_font = FontId::monospace(cell.wide_size);
-        let cell_font = if cd.wide { &wide_font } else { &font };
-        if let Some(shape) = super::ink::shape(
-            ctx,
-            Pos2::new(r.min.x, r.center().y),
-            cd.text.as_str(),
-            cell_font.clone(),
-            glyph,
-            cd.italic,
-        ) {
-            out.push(shape);
-        }
-        if cd.bold {
-            if let Some(shape) = super::ink::shape(
-                ctx,
-                Pos2::new(r.min.x + 0.5, r.center().y),
-                cd.text.as_str(),
-                cell_font.clone(),
-                glyph,
-                cd.italic,
-            ) {
-                out.push(shape);
+        let cell_size = if cd.wide { cell.wide_size } else { a.font_size };
+        let ink_epoch = super::ink::epoch(ctx);
+        if let Some(galley) =
+            super::ink::galley(ctx, ink_epoch, cd.text.as_str(), cell_size, cd.italic)
+        {
+            let cy = r.center().y;
+            if cd.bold {
+                out.push(super::ink::shape_from_galley(
+                    Pos2::new(r.min.x, cy),
+                    galley.clone(),
+                    glyph,
+                ));
+                out.push(super::ink::shape_from_galley(
+                    Pos2::new(r.min.x + 0.5, cy),
+                    galley,
+                    glyph,
+                ));
+            } else {
+                out.push(super::ink::shape_from_galley(
+                    Pos2::new(r.min.x, cy),
+                    galley,
+                    glyph,
+                ));
             }
         }
     }

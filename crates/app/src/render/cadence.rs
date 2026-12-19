@@ -21,7 +21,7 @@
 //! viewport passes (`finish_viewports`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use layout_tree::PaneId;
@@ -56,7 +56,8 @@ const UNFOCUSED_FLOOR: Duration = Duration::from_millis(50);
 
 /// Adaptive CPU budget (render/frame_cpu.rs): the output pacing floor is
 /// never allowed below the rate that keeps one frame's EMA cost inside
-/// `TERMINATOR_CPU_TARGET_PCT` (default 1%) of one core. Bounds keep the
+/// `TERMINATOR_CPU_TARGET_PCT` (default 0.6% hardware / 0.3% software) of
+/// one core. Bounds keep the
 /// schedule sane: at least 1fps (a visible tail) and at most 1s/frame.
 /// The floor is deliberately lower than the old 4fps/250ms pair: a host
 /// whose per-frame cost is several ms (software rasterizer, huge font,
@@ -146,10 +147,21 @@ pub fn begin_viewports() {
     ALL_HIDDEN.store(true, Ordering::Relaxed);
 }
 
+/// Combine a viewport's `minimized` and `occluded` flags into a single
+/// hidden observation for [`report_viewport`]: either being `Some(true)`
+/// means the surface is not visible; both `None` stays `None` (latency bias).
+pub fn viewport_hidden(minimized: Option<bool>, occluded: Option<bool>) -> Option<bool> {
+    match (minimized, occluded) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (None, None) => None,
+        _ => Some(false),
+    }
+}
+
 /// Fold ONE viewport's state (root or secondary; called from
 /// `windows::render`). Takes the raw `Option<bool>` viewport fields; a
 /// missing observation keeps the latency-biased default - missing focus
-/// counts as focused, missing minimized counts as visible.
+/// counts as focused, missing hidden counts as visible.
 pub fn report_viewport(focused: Option<bool>, minimized: Option<bool>) {
     if focused.unwrap_or(true) {
         ANY_FOCUSED.store(true, Ordering::Relaxed);
@@ -283,13 +295,35 @@ fn hidden_clamp(delay: Duration, hidden: bool) -> Duration {
     }
 }
 
+/// Effective root repaint delay after single-pass and hidden clamping.
+pub fn effective_root_delay(delay: Duration) -> Duration {
+    hidden_clamp(wake_delay(delay), HIDDEN.load(Ordering::Relaxed))
+}
+
 /// Request a ROOT repaint after `delay`, hidden-aware: the delay first
 /// keeps single-pass semantics ([`wake_delay`]), then - while
-/// minimized - collapses to the [`HIDDEN_HEARTBEAT`] cadence so the
-/// unmapped surface cannot spin the loop without its vblank brake.
+/// minimized or occluded - collapses to the [`HIDDEN_HEARTBEAT`] cadence
+/// so an unmapped surface cannot spin the loop without its vblank brake.
 pub fn request_root_after(ctx: &egui::Context, delay: Duration) {
-    let delay = hidden_clamp(wake_delay(delay), HIDDEN.load(Ordering::Relaxed));
+    let delay = effective_root_delay(delay);
     ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+}
+
+/// Wake ROOT immediately (single-pass) for an IPC request without the
+/// hidden heartbeat clamp: when all viewports are hidden/occluded eframe
+/// runs a zero-GPU logic-only pass (`App::logic`), so `terminator-ctl`
+/// stays responsive while hidden at negligible CPU cost.
+pub fn request_ipc_wake(ctx: &egui::Context) {
+    ctx.request_repaint_after_for(SOON_SINGLE_PASS, egui::ViewportId::ROOT);
+}
+
+/// Arm an earlier output-wake target timestamp (ms since process start).
+/// Returns `true` only when `target_ms` strictly improves on the currently
+/// armed deadline, suppressing redundant cross-thread repaint calls during
+/// high-rate PTY output bursts inside a pacing floor.
+pub fn wake_dedup_arm(armed_ms: &AtomicU64, target_ms: u64) -> bool {
+    let prev = armed_ms.fetch_min(target_ms, Ordering::Relaxed);
+    target_ms < prev
 }
 
 /// Ask for a ROOT repaint "as soon as possible, but single-pass": a
@@ -301,6 +335,12 @@ pub fn request_soon_single_pass(ctx: &egui::Context) {
     request_root_after(ctx, SOON_SINGLE_PASS);
 }
 
+/// Margin added when compensating for egui's `predicted_dt` subtraction on
+/// wall-clock/square-wave deadlines (blink edges, backoff/grace): absorbs f32
+/// phase rounding and timer jitter so a single wakeup lands strictly past the
+/// deadline instead of waking ~16.7ms early and double-/triple-firing.
+pub const DEADLINE_SLACK: Duration = Duration::from_millis(2);
+
 /// Clamp a wake delay so a due (ZERO) deadline still yields a
 /// SINGLE-pass wake: egui 0.36 arms the double pass only for exactly
 /// ZERO, while `predicted_dt` is subtracted from any non-zero delay, so
@@ -309,6 +349,38 @@ pub fn request_soon_single_pass(ctx: &egui::Context) {
 /// consuming deadlines.
 pub fn wake_delay(wait: Duration) -> Duration {
     wait.max(SOON_SINGLE_PASS)
+}
+
+/// Compensate a deadline wait for egui's `predicted_dt` subtraction
+/// (`context.rs` `request_repaint_after`). A due (`ZERO`) deadline stays
+/// [`SOON_SINGLE_PASS`]; a future deadline adds `predicted_dt + DEADLINE_SLACK`
+/// so the real wakeup lands just past the edge on the very first pass.
+pub fn deadline_wake(wait: Duration, predicted_dt: Duration) -> Duration {
+    if wait.is_zero() {
+        SOON_SINGLE_PASS
+    } else {
+        wait.saturating_add(predicted_dt)
+            .saturating_add(DEADLINE_SLACK)
+    }
+}
+
+/// Minimum wait imposed on visual-only animation deadlines (cursor blink,
+/// blink-attribute text) while the CPU governor is actively budgeting
+/// unattended output: prevents a blink edge from cutting in ahead of the
+/// governor's frame floor and injecting unbudgeted frames. Idle blink edges
+/// (800-1200ms) already exceed typical hardware budget floors so they pass
+/// through untouched; human interaction and disabled-governor modes return
+/// `Duration::ZERO`.
+pub fn visual_deadline_floor(
+    governor_enabled: bool,
+    ema_us: u64,
+    target_pct: f32,
+    interaction_age: Option<Duration>,
+) -> Duration {
+    if !governor_enabled || ema_us == 0 || interaction_age.is_some() {
+        return Duration::ZERO;
+    }
+    budget_floor(ema_us, target_pct)
 }
 
 /// Seconds until the next on/off edge of a duty-cycle square wave whose
@@ -341,6 +413,21 @@ pub fn next_deadline(
     sess: &SessionMap,
     needs: Needs,
 ) -> Option<Duration> {
+    next_deadline_paced(now, now_s, sess, needs, Duration::ZERO)
+}
+
+/// Like [`next_deadline`], but clamps visual-only animation deadlines
+/// (`cursor_blink` and `blink_text`) to at least `visual_floor` so they cannot
+/// fire unbudgeted extra frames ahead of the active CPU governor floor.
+/// Live gestures and operational deadlines (`retry_at`, `reconnect_at`,
+/// `exited_seen`) are never delayed by `visual_floor`.
+pub fn next_deadline_paced(
+    now: Instant,
+    now_s: f32,
+    sess: &SessionMap,
+    needs: Needs,
+    visual_floor: Duration,
+) -> Option<Duration> {
     let mut out: Option<Duration> = None;
     let keep_min = |a: Option<Duration>, b: Option<Duration>| match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
@@ -350,13 +437,12 @@ pub fn next_deadline(
         out = Some(INTERACT_SLICE);
     }
     if needs.cursor_blink {
-        out = keep_min(out, Some(next_edge(now_s, CURSOR_PERIOD_S, CURSOR_ON_S)));
+        let edge = next_edge(now_s, CURSOR_PERIOD_S, CURSOR_ON_S).max(visual_floor);
+        out = keep_min(out, Some(edge));
     }
     if needs.blink_text {
-        out = keep_min(
-            out,
-            Some(next_edge(now_s, TEXT_BLINK_PERIOD_S, TEXT_BLINK_ON_S)),
-        );
+        let edge = next_edge(now_s, TEXT_BLINK_PERIOD_S, TEXT_BLINK_ON_S).max(visual_floor);
+        out = keep_min(out, Some(edge));
     }
     out = keep_min(out, min_map(&sess.retry_at, Duration::ZERO, now));
     out = keep_min(out, min_map(&sess.reconnect_at, Duration::ZERO, now));
@@ -365,321 +451,5 @@ pub fn next_deadline(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn empty() -> SessionMap {
-        crate::session_map::session_map()
-    }
-
-    #[test]
-    fn idle_without_needs_or_deadlines_is_none() {
-        assert!(next_deadline(Instant::now(), 0.0, &empty(), Needs::default()).is_none());
-    }
-
-    /// Milliseconds, rounded: f32 duty math drifts a few 100ns, so edge
-    /// asserts compare at ~1ms resolution instead of exact equality.
-    fn close(actual: Duration, want_ms: i64) {
-        let got = actual.as_millis() as i64;
-        assert!(
-            (got - want_ms).abs() <= 2,
-            "edge {actual:?} ~= {want_ms}ms (got {got}ms)"
-        );
-    }
-
-    #[test]
-    fn blink_edges_land_on_duty_boundaries() {
-        // Cursor: 1.2s on / 0.8s off per 2s.
-        close(next_edge(0.0, 2.0, 1.2), 1200);
-        close(next_edge(1.2, 2.0, 1.2), 800);
-        close(next_edge(1.9, 2.0, 1.2), 100);
-        // Text: 0.5s on / 0.5s off per 1s.
-        close(next_edge(0.2, 1.0, 0.5), 300);
-        close(next_edge(0.6, 1.0, 0.5), 400);
-        // Negative clocks stay well-defined (rem_euclid).
-        close(next_edge(-1.3, 2.0, 1.2), 500);
-    }
-
-    #[test]
-    fn picks_the_earliest_need() {
-        let now = Instant::now();
-        let needs = Needs {
-            cursor_blink: true,
-            blink_text: true,
-            interacting: false,
-        };
-        let d = next_deadline(now, 0.25, &empty(), needs).expect("some deadline");
-        assert_eq!(d, Duration::from_millis(250)); // text edge < cursor edge
-
-        // A live gesture caps the wait at the interaction slice.
-        let live = Needs {
-            interacting: true,
-            ..needs
-        };
-        assert_eq!(
-            next_deadline(now, 0.25, &empty(), live),
-            Some(INTERACT_SLICE)
-        );
-    }
-
-    #[test]
-    fn backoff_and_grace_maps_contribute_deadlines() {
-        let mut sess = empty();
-        let now = Instant::now();
-        sess.retry_at.insert(1, now + Duration::from_millis(150));
-        sess.reconnect_at
-            .insert(2, now + Duration::from_millis(300));
-        // seen 200ms ago + EXIT_GRACE(250ms) -> due in 50ms: earliest.
-        sess.exited_seen.insert(3, now - Duration::from_millis(200));
-        let d = next_deadline(now, 0.0, &sess, Needs::default()).expect("some deadline");
-        assert_eq!(d, Duration::from_millis(50));
-    }
-
-    #[test]
-    fn overdue_instant_clamps_to_immediate() {
-        let mut sess = empty();
-        let now = Instant::now();
-        sess.retry_at.insert(7, now - Duration::from_secs(1));
-        let d = next_deadline(now, 0.0, &sess, Needs::default()).expect("some deadline");
-        assert_eq!(d, Duration::ZERO);
-    }
-
-    #[test]
-    fn output_wake_waits_out_the_floor() {
-        let floor = Duration::from_millis(16);
-        let pred = Duration::from_micros(16_670); // 1/60s, egui's default
-                                                  // A frame just rendered: the requested delay adds predicted_dt
-                                                  // back on top of the remaining floor, because egui subtracts it.
-        assert_eq!(
-            output_wake_paced(Duration::ZERO, pred, floor),
-            Duration::from_micros(32_670)
-        );
-        // egui's real default prediction (1/60s), from mid-floor: ~28.67ms.
-        let pred60 = Duration::from_secs_f64(1.0 / 60.0);
-        let d = output_wake_paced(Duration::from_millis(4), pred60, floor);
-        let ms = d.as_secs_f64() * 1e3;
-        assert!(
-            (ms - 28.67).abs() < 0.01,
-            "mid-floor delay {ms}ms ~= 28.67ms"
-        );
-        // A real wait: never zero, so egui never arms the double pass.
-        assert!(!d.is_zero());
-    }
-
-    #[test]
-    fn output_wake_is_immediate_once_the_floor_elapsed() {
-        let floor = Duration::from_millis(16);
-        let pred = Duration::from_millis(17);
-        // At, past and long past the floor: one pseudo-immediate pass.
-        assert_eq!(output_wake_paced(floor, pred, floor), SOON_SINGLE_PASS);
-        assert_eq!(
-            output_wake_paced(Duration::from_millis(20), pred, floor),
-            Duration::from_millis(1)
-        );
-        assert_eq!(
-            output_wake_paced(Duration::from_secs(5), pred, floor),
-            Duration::from_millis(1)
-        );
-        assert!(!SOON_SINGLE_PASS.is_zero());
-    }
-
-    #[test]
-    fn output_wake_with_floor_off_is_a_single_immediate_pass() {
-        // `TERMINATOR_FRAME_FLOOR_MS=0` = floor off: no coalescing
-        // window - one immediate pass, never the zero-delay double pass.
-        assert_eq!(
-            output_wake_paced(Duration::ZERO, Duration::from_millis(16), Duration::ZERO),
-            SOON_SINGLE_PASS
-        );
-    }
-
-    #[test]
-    fn hidden_clamp_collapses_short_requests_onto_the_heartbeat() {
-        let beat = HIDDEN_HEARTBEAT;
-        // Hidden: anything shorter than the heartbeat collapses onto it,
-        // including the pseudo-immediate single-pass wake.
-        assert_eq!(hidden_clamp(Duration::ZERO, true), beat);
-        assert_eq!(hidden_clamp(SOON_SINGLE_PASS, true), beat);
-        assert_eq!(hidden_clamp(Duration::from_millis(50), true), beat);
-        // Longer waits (blink edges, backoff) are never shortened.
-        assert_eq!(
-            hidden_clamp(Duration::from_secs(2), true),
-            Duration::from_secs(2)
-        );
-        // Visible: untouched.
-        assert_eq!(hidden_clamp(Duration::ZERO, false), Duration::ZERO);
-        assert_eq!(hidden_clamp(SOON_SINGLE_PASS, false), SOON_SINGLE_PASS);
-    }
-
-    #[test]
-    fn cpu_budget_decision_table() {
-        let ms = |d: Duration| d.as_millis() as i64;
-        // 1% target: 0.5ms/frame -> 50ms, 1ms -> 100ms, 2ms -> 200ms,
-        // 3.3ms -> 330ms (3fps), 10ms -> the 1s ceiling (1fps floor).
-        assert_eq!(ms(budget_floor(500, 1.0)), 50);
-        assert_eq!(ms(budget_floor(1_000, 1.0)), 100);
-        assert_eq!(ms(budget_floor(2_000, 1.0)), 200);
-        assert_eq!(ms(budget_floor(3_300, 1.0)), 330);
-        assert_eq!(ms(budget_floor(10_000, 1.0)), 1_000);
-        assert_eq!(ms(budget_floor(20_000, 1.0)), 1_000);
-        // 2% target doubles the allowed rate at the same cost.
-        assert_eq!(ms(budget_floor(500, 2.0)), 25);
-        assert_eq!(ms(budget_floor(1_000, 2.0)), 50);
-        assert_eq!(ms(budget_floor(2_000, 2.0)), 100);
-        // Off / unknown -> the 16ms floor (never 250).
-        assert_eq!(ms(budget_floor(2_000, 0.0)), 16);
-        assert_eq!(ms(budget_floor(0, 1.0)), 16);
-        assert_eq!(ms(budget_floor(100, 1.0)), 16, "fast frames keep 60fps");
-    }
-
-    #[test]
-    fn budgeted_floor_stacks_interactive_focus_and_budget() {
-        let ms = |d: Duration| d.as_millis() as i64;
-        // Interactive: latency wins, 16ms floor even for a 2ms pass.
-        assert_eq!(
-            ms(budgeted_floor_for(
-                true,
-                Duration::from_millis(16),
-                2_000,
-                1.0,
-                Some(Duration::ZERO)
-            )),
-            16
-        );
-        // Unfocused raises to 50ms, never lowered by a cheaper budget.
-        assert_eq!(
-            ms(budgeted_floor_for(
-                false,
-                Duration::from_millis(16),
-                500,
-                1.0,
-                None
-            )),
-            50
-        );
-        // Budget above the unfocused floor wins.
-        assert_eq!(
-            ms(budgeted_floor_for(
-                true,
-                Duration::from_millis(16),
-                2_000,
-                1.0,
-                None
-            )),
-            200
-        );
-        // Exemplar of the 10Hz target: a 2.6ms pass at 1% = 3.8fps
-        // (1/3.846s = 259ms; floor arithmetic is f32).
-        assert_eq!(
-            ms(budgeted_floor_for(
-                true,
-                Duration::from_millis(16),
-                2_600,
-                1.0,
-                None
-            )),
-            259
-        );
-    }
-
-    #[test]
-    fn interaction_relaxes_only_after_the_full_latency_head() {
-        let ms = |d: Duration| d.as_millis() as i64;
-        // First 150ms: always 60fps, even when over budget.
-        assert_eq!(
-            ms(interactive_floor(2_600, 1.0, Duration::from_millis(149))),
-            16
-        );
-        // Tail with an over-budget frame: ~30fps.
-        assert_eq!(
-            ms(interactive_floor(2_600, 1.0, Duration::from_millis(150))),
-            33
-        );
-        // A budget floor between 16.7ms and 33ms keeps its faster pace;
-        // replacing it with a flat 33ms would make interaction SLOWER
-        // than the unattended governor.
-        assert_eq!(
-            ms(interactive_floor(200, 1.0, Duration::from_millis(150))),
-            20
-        );
-        // A cheap frame keeps 60fps for the whole latch.
-        assert_eq!(ms(interactive_floor(100, 1.0, Duration::from_secs(1))), 16);
-        // The governor being off cannot throttle interaction.
-        assert_eq!(
-            ms(interactive_floor(10_000, 0.0, Duration::from_secs(1))),
-            16
-        );
-    }
-
-    #[test]
-    fn unfocused_floor_is_raised_never_lowered() {
-        // Focused: every floor (incl. explicit OFF) passes through.
-        assert_eq!(floor_for(true, Duration::ZERO), Duration::ZERO);
-        assert_eq!(
-            floor_for(true, Duration::from_millis(16)),
-            Duration::from_millis(16)
-        );
-        // Unfocused: raised to the 50ms floor, never lowered; explicit
-        // OFF stays off.
-        assert_eq!(floor_for(false, Duration::from_millis(16)), UNFOCUSED_FLOOR);
-        assert_eq!(floor_for(false, Duration::ZERO), Duration::ZERO);
-        assert_eq!(
-            floor_for(false, Duration::from_millis(80)),
-            Duration::from_millis(80)
-        );
-    }
-
-    #[test]
-    fn viewport_aggregation_is_or_focus_and_hidden() {
-        // Pin a deterministic start (these statics are process-global).
-        observe(Some(false), Some(false));
-        // Root unfocused+minimized, secondary focused+visible: ANY focus
-        // keeps the focus floor and ALL-hidden fails.
-        begin_viewports();
-        report_viewport(Some(false), Some(true));
-        report_viewport(Some(true), Some(false));
-        finish_viewports();
-        assert!(!hidden());
-        assert_eq!(
-            pacing_floor(Duration::from_millis(16)),
-            Duration::from_millis(16)
-        );
-        // Every viewport minimized: hidden heartbeat + unfocused floor.
-        begin_viewports();
-        report_viewport(Some(false), Some(true));
-        report_viewport(Some(false), Some(true));
-        finish_viewports();
-        assert!(hidden());
-        assert_eq!(pacing_floor(Duration::from_millis(16)), UNFOCUSED_FLOOR);
-        // Missing observations bias toward latency: no focus report
-        // counts as focused, no minimized report counts as visible.
-        begin_viewports();
-        report_viewport(None, None);
-        finish_viewports();
-        assert!(!hidden());
-        assert_eq!(
-            pacing_floor(Duration::from_millis(16)),
-            Duration::from_millis(16)
-        );
-        // ...even against an all-minimized sibling: hidden stays false
-        // while ANY viewport's minimized observation is missing.
-        begin_viewports();
-        report_viewport(Some(false), None);
-        report_viewport(Some(false), Some(true));
-        finish_viewports();
-        assert!(!hidden());
-        // Leave the latency-biased defaults behind for anything after.
-        observe(Some(true), Some(false));
-    }
-
-    #[test]
-    fn wake_delay_clamps_only_due_deadlines() {
-        // A same-frame (due) deadline stays a single-pass wake.
-        assert_eq!(wake_delay(Duration::ZERO), SOON_SINGLE_PASS);
-        // Real waits pass through untouched.
-        assert_eq!(
-            wake_delay(Duration::from_millis(50)),
-            Duration::from_millis(50)
-        );
-    }
-}
+#[path = "cadence/tests.rs"]
+mod tests;

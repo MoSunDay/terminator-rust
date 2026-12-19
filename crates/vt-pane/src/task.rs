@@ -1,12 +1,14 @@
 //! Session wiring: pty reader thread, terminal state, key encoding.
 
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+mod stop_pipe;
 
 use anyhow::{bail, Context, Result};
 use libghostty_vt::key::{Action, Encoder as KeyEncoder, Event as KeyEvent, Mods};
@@ -103,8 +105,11 @@ impl SessionOpts {
 pub struct Session {
     handle: PtyHandle,
     events: Receiver<PtyEvent>,
-    /// Set by `terminate`; the reader thread polls it between reads.
+    /// Set by `terminate`/`stop_reader`; paired with `stop_wake` so the
+    /// reader sleeps indefinitely in `poll(2)` when idle and exits immediately.
     stop: Arc<AtomicBool>,
+    /// Write end of the reader's self-pipe (closing on Drop also wakes it).
+    stop_wake: Option<OwnedFd>,
     /// Set by the reader thread right before it closes the master fd;
     /// guards the UI-thread write path against the reused fd number.
     closed: Arc<AtomicBool>,
@@ -275,17 +280,22 @@ fn assemble(
     let pid = handle.child_pid;
     let wake = opts.wake.clone();
     let stop = Arc::new(AtomicBool::new(false));
+    let (stop_rx, stop_wake) = match stop_pipe::open() {
+        Some((rx, tx)) => (Some(rx), Some(tx)),
+        None => (None, None),
+    };
     let stop_reader = Arc::clone(&stop);
     let closed_reader = Arc::clone(&closed);
     thread::Builder::new()
         .name("pty-reader".to_string())
-        .spawn(move || reader_loop(read_fd, pid, stop_reader, closed_reader, tx, wake))
+        .spawn(move || reader_loop(read_fd, pid, stop_reader, stop_rx, closed_reader, tx, wake))
         .context("spawning reader thread")?;
 
     Ok(Session {
         handle,
         events: rx,
         stop,
+        stop_wake,
         closed,
         term,
         render_state,
@@ -346,6 +356,7 @@ fn reader_loop(
     fd: i32,
     pid: i32,
     stop: Arc<AtomicBool>,
+    stop_rx: Option<OwnedFd>,
     closed: Arc<AtomicBool>,
     tx: std::sync::mpsc::Sender<PtyEvent>,
     wake: Option<Wake>,
@@ -362,24 +373,20 @@ fn reader_loop(
         if stop.load(Ordering::Relaxed) {
             break; // terminated from the UI side: no exit event needed
         }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll on one valid fd with a bounded timeout.
-        let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
+        match stop_pipe::poll_master(fd, stop_rx.as_ref()) {
+            stop_pipe::PollStatus::Ready => {}
+            stop_pipe::PollStatus::Interrupted => continue,
+            stop_pipe::PollStatus::StopOrTimeout => {
+                if stop_rx.is_some() || stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 continue;
             }
-            let _ = tx.send(PtyEvent::Exit(-1));
-            woke(&wake);
-            break;
-        }
-        if rc == 0 {
-            continue; // poll timeout: re-check the stop flag
+            stop_pipe::PollStatus::Error => {
+                let _ = tx.send(PtyEvent::Exit(-1));
+                woke(&wake);
+                break;
+            }
         }
         // SAFETY: plain C read on an int fd.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -424,6 +431,7 @@ fn reader_loop(
 /// not exited by then. Safe to call on already-dead sessions.
 pub fn terminate(sess: &mut Session) {
     sess.stop.store(true, Ordering::Relaxed);
+    stop_pipe::signal(sess.stop_wake.as_ref());
     let pid = sess.handle.child_pid;
     if pid <= 0 {
         return;
@@ -464,6 +472,7 @@ fn signal_group(pid: i32, sig: i32) {
 /// reader thread closes it (it remains the sole closer).
 pub fn stop_reader(sess: &Session) {
     sess.stop.store(true, Ordering::Relaxed);
+    stop_pipe::signal(sess.stop_wake.as_ref());
 }
 
 /// True once the reader thread has closed the master fd (its `closed` flag).

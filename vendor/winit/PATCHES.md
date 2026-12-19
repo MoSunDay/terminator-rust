@@ -28,3 +28,21 @@ server-restart lifecycle bugs (paired with `crates/app/src/input/xim_guard/`):
    - Log warnings instead of `.expect(...)` panicking when `Ime::focus`,
      `Ime::unfocus`, or `Ime::remove_context` observe an `XError` (such as
      `BadWindow` while the XIM server is dying).
+4. `src/platform_impl/linux/wayland/{window/state.rs,state.rs,event_loop/mod.rs}`:
+   - Fix 100% single-core CPU spin under Wayland when `eframe` arms
+     `ControlFlow::Poll` + `window.request_redraw()` while `winit` throttles
+     `WindowEvent::RedrawRequested` on an unanswered `wl_surface.frame`
+     callback (`FrameCallbackState::Requested`) — both during visible vblank
+     waits and indefinitely when a window is minimized, occluded, or on an
+     inactive workspace (Wayfire / Sway / Hyprland / GNOME).
+   - `EventLoop::blocked_frame_callback_deadline`: when `ControlFlow::Poll` is
+     active solely because pending redraws are blocked on in-flight frame
+     callbacks (and no other events are queued), sleep in `calloop` until
+     `wl_callback::done` arrives or `FRAME_CALLBACK_OCCLUDED_TIMEOUT` (250ms)
+     elapses instead of looping with `timeout = Some(Duration::ZERO)`.
+   - After 250ms unanswered, emit `WindowEvent::Occluded(true)` before
+     delivering `WindowEvent::RedrawRequested` (while keeping
+     `FrameCallbackState::Requested`), allowing `eframe` to run zero-GPU
+     logic-only passes (`App::logic`: IPC + PTY drain) and reset
+     `ControlFlow::Wait`. When `wl_callback::done` arrives on restore, emit
+     `WindowEvent::Occluded(false)` and schedule a fresh redraw.

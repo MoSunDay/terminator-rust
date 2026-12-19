@@ -170,6 +170,7 @@ echo "capture round-trip OK"
 
 # --- 4. pixel assertions ----------------------------------------------------
 step "scrot + PIL ink-component assertions"
+sleep 0.3   # let the current frame finish presenting after ctl capture
 scrot -o "$ROOT/scr.png"
 export SCRCAP="$ROOT/scr.png"
 python3 - <<'PY'

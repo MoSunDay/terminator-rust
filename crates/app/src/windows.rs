@@ -107,10 +107,17 @@ pub fn render(ui: &mut egui::Ui, d: &mut Data, idx: usize) {
     // keeps the focus floor even while the root is unfocused, and only
     // ALL-minimized trips the hidden heartbeat. Missing observations
     // bias toward latency (focused + visible).
-    let (v_focused, v_minimized) = ui
-        .ctx()
-        .input(|i| (i.viewport().focused, i.viewport().minimized));
-    render::cadence::report_viewport(v_focused, v_minimized);
+    let (v_focused, v_minimized, v_occluded) = ui.ctx().input(|i| {
+        (
+            i.viewport().focused,
+            i.viewport().minimized,
+            i.viewport().occluded,
+        )
+    });
+    render::cadence::report_viewport(
+        v_focused,
+        render::cadence::viewport_hidden(v_minimized, v_occluded),
+    );
     // Window outline target: capture the full rect BEFORE the panels
     // below partition it (the border is painted at the end of the pass).
     let win_rect = ui.max_rect();

@@ -26,6 +26,9 @@ use crate::state::{data, fresh_keep_prefs, fresh_state, AppState, Data};
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 /// Start of the last ROOT pass, in ms since [`PROCESS_START`].
 static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+/// Earliest pty-output wake target already armed since the last pass
+/// started (ms since [`PROCESS_START`]; `u64::MAX` = none armed).
+static NEXT_WAKE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// egui's `predicted_dt` (microseconds), refreshed at the start of every
 /// root pass; pre-seeded with the fallback so an early wake paces sanely.
 static PREDICTED_DT_US: AtomicU64 = AtomicU64::new(render::stats::PREDICTED_DT_FALLBACK_US);
@@ -117,7 +120,8 @@ impl Terminator {
         d.sess.wake = Some(Arc::new(move || {
             // Time since the last root pass started, ms-quantized (fine
             // for a 16ms floor; see the statics above).
-            let since_last_frame = Duration::from_millis(since_start_ms())
+            let now_ms = since_start_ms();
+            let since_last_frame = Duration::from_millis(now_ms)
                 .saturating_sub(Duration::from_millis(LAST_FRAME_MS.load(Ordering::Relaxed)));
             let predicted = Duration::from_micros(PREDICTED_DT_US.load(Ordering::Relaxed).max(1));
             // Output pacing floor: the base 16ms coalescing window,
@@ -140,7 +144,15 @@ impl Terminator {
                 render::cadence::pacing_floor(base)
             };
             let delay = render::cadence::output_wake_paced(since_last_frame, predicted, floor);
-            render::cadence::request_root_after(&wake_ctx, delay)
+            let effective = render::cadence::effective_root_delay(delay);
+            let wait_ms = effective
+                .saturating_sub(predicted)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let target_ms = now_ms.saturating_add(wait_ms);
+            if render::cadence::wake_dedup_arm(&NEXT_WAKE_MS, target_ms) {
+                render::cadence::request_root_after(&wake_ctx, delay);
+            }
         }));
         Self {
             data: d,
@@ -160,7 +172,71 @@ impl Terminator {
     }
 }
 
+/// True when every known viewport is explicitly hidden (minimized or
+/// occluded) - matching eframe's `!show_ui` logic-only pass condition.
+fn all_viewports_hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        !i.raw.viewports.is_empty() && i.raw.viewports.values().all(|v| v.visible() == Some(false))
+    })
+}
+
 impl eframe::App for Terminator {
+    /// Headless logic pass for minimized/occluded windows: eframe calls
+    /// `logic()` without `ui()` when `!show_ui` (minimized on X11/macOS/
+    /// Windows, or occluded / off-workspace on Wayland). Visible passes skip
+    /// this and run the full pipeline inside `ui()`.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !all_viewports_hidden(ctx) {
+            return;
+        }
+        LAST_FRAME_MS.store(since_start_ms(), Ordering::Relaxed);
+        NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
+        render::cadence::observe(Some(false), Some(true));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_if_dirty();
+        }
+        self.data.st.active = self.data.st.focus;
+        if let Some(i) = self.ipc.as_mut() {
+            ipc::server::drain(i, &mut self.data);
+        }
+        let pal = render::colors::palette_of(&self.data.st.theme_name);
+        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        for pane in session_map::pump_all(&mut self.data.sess) {
+            self.data.ui.notices.insert(pane);
+        }
+        actions::auto_degrade(&mut self.data.st, &mut self.data.sess, &mut self.data.dirty);
+        actions::reconnect::pump(&self.data.st, &mut self.data.sess);
+        actions::ensure_sessions(&self.data.st, &mut self.data.sess);
+        actions::close_exited(
+            &mut self.data.st,
+            &mut self.data.sess,
+            &mut self.data.ui,
+            &mut self.data.dirty,
+        );
+        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        self.data.st.active = self.data.st.focus;
+        self.save_if_dirty();
+        if self.data.ui.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Only non-visual deadlines (spawn/reconnect backoff, exit grace) wake
+        // an occluded app; idle hidden windows sleep with zero timer ticks.
+        if let Some(wait) = render::cadence::next_deadline(
+            Instant::now(),
+            0.0,
+            &self.data.sess,
+            render::cadence::Needs::default(),
+        ) {
+            let predicted = Duration::from_micros(render::stats::predicted_dt_us(
+                ctx.input(|i| i.predicted_dt),
+            ));
+            render::cadence::request_root_after(
+                ctx,
+                render::cadence::deadline_wake(wait, predicted),
+            );
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Frame instrumentation anchors: `t0` times the WHOLE root pass
         // (every window renders inside it) and only surfaces with
@@ -173,6 +249,7 @@ impl eframe::App for Terminator {
         let t0 = Instant::now();
         let ctx = ui.ctx().clone();
         LAST_FRAME_MS.store(since_start_ms(), Ordering::Relaxed);
+        NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
         PREDICTED_DT_US.store(
             render::stats::predicted_dt_us(ctx.input(|i| i.predicted_dt)),
             Ordering::Relaxed,

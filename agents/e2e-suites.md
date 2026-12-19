@@ -52,6 +52,14 @@ Commit: c367a906467497c07e05f722545a878a7cf0a8c1
   在采样前隔离 setup 的 ctl traffic 与首帧 GL 抖动。走 `e2e_sandbox`
   → TERMINATOR_OPAQUE=1 + TERMINATOR_NO_MOTION=1（S1/S7 必须是
   帧静止态；悬停/光标动画的驱动另有 perf 用例覆盖）
+- Wayland CPU e2e（`e2e-wayland-cpu.sh`）：隔离 headless `sway`
+  （`WLR_BACKENDS=headless`，支持 `WAYLAND_GPU_BACKEND=native|gl` 与
+  `--bundle`）；W1 切工作区隐藏空转（光标闪烁开启）主线程 avg <1%、
+  max1s ≤2%、0 帧，W2 隐藏态 `ctl list/send/capture` ≤2s 响应并排水，
+  W3 隐藏态 60Hz spinner 主线程 avg <2%、总进程 <5%、0 帧，W4 切回工作区后
+  经 `wl_callback::done` 解除遮挡并恢复出帧，W5 可见空闲（光标闪烁开启）
+  `max_fps ≤ 1.5`（防 `predicted_dt` 三连帧）且 native 下 proc/main avg <1%，
+  W6 可见 10Hz spinner 稳态 main avg <1% 且 native 下 proc avg <1%。
 - mouse/key e2e（`e2e-mouse-key.sh`）：裸 Ctrl+C 的 ^C 回显、跨 pane 拖拽
   SGR 投递到按下者、Shift+PageUp/End 翻页、Ctrl+C 真打断前台任务
 - multi-window e2e（`e2e-windows.sh`）：Ctrl+Shift+N 真开第二个 X 窗口、

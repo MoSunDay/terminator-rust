@@ -157,12 +157,11 @@ impl Cache {
             e.rows.resize_with(usize::from(fr.rows), RowEntry::default);
         }
         let at = grid::cursor_cell(fr);
-        for y in 0..usize::from(fr.rows) {
+        for (y, entry) in e.rows.iter_mut().enumerate().take(usize::from(fr.rows)) {
             let hole = match at {
                 Some((cx, cy)) if usize::from(cy) == y => Some(cx),
                 _ => None,
             };
-            let entry = &mut e.rows[y];
             // `built` makes a missing generation a never-match against a
             // FRESH entry without an in-band sentinel value (a sentinel
             // collided with `Frame::default()`'s generation and skipped

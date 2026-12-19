@@ -337,10 +337,9 @@ fn forward(
         return ipc_proto::Response::err("app shutting down");
     }
     // The command is now IN the UI thread's queue: wake it with a
-    // single-pass root repaint. Waking before the push let an early
-    // drain find an empty queue and wait for an unrelated event (or the
-    // 5s reply timeout) - the intermittent ctl timeout.
-    crate::render::cadence::request_soon_single_pass(ctx);
+    // single-pass root repaint (not clamped by the hidden heartbeat so
+    // `terminator-ctl` stays fast via `App::logic` even while occluded).
+    crate::render::cadence::request_ipc_wake(ctx);
     match rx.recv_timeout(REPLY_TIMEOUT) {
         Ok(resp) => resp,
         Err(_) => ipc_proto::Response::err("app not responding"),

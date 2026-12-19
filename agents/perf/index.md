@@ -424,3 +424,68 @@ M6 把无人值守输出压到 1fps 后，软件光栅沙箱的剩余账单仍�
   -- -D warnings` 绿；`cargo fmt --check` 绿。
 - 未做 P2：每帧全屏 raster/present 仍是软件后端主成本；vendor
   egui-wgpu + damage 局部重绘是下一步结构杠杆。
+
+## Wayland `ControlFlow::Poll` 100% 忙等与遮挡逻辑帧（2026-12-18 修复）
+- **根因**：`egui-wgpu` 每帧通过 `window.pre_present_notify()` 挂起 `wl_surface.frame`
+  回调（`FrameCallbackState::Requested`）；下一重绘到期时 `eframe 0.36.1` 在
+  `check_redraw_requests` 中设置 `ControlFlow::Poll` 并调用 `window.request_redraw()`，
+  而 `winit` Wayland 在 `FrameCallbackState::Requested` 期间抑制 `WindowEvent::RedrawRequested`，
+  导致 `eframe` 无法回到 `ControlFlow::Wait`，事件循环在 `loop_dispatch(Duration::ZERO)`
+  无限空转。窗口切到其他工作区/最小化/被遮挡时合成器停发帧回调，主线程持续跑满 100%
+  单核（同时 `terminator-ctl` 5s 超时）；可见态在 vblank 等待区间内同样触发短时忙等。
+- **修复**：
+  1. `vendor/winit` Wayland（见 `vendor/winit/PATCHES.md` #4）：`ControlFlow::Poll`
+     仅因帧回调受阻且无其他待派发事件时，`calloop` 睡眠至 `wl_callback::done` 到达或
+     250ms 超时；超时后发 `WindowEvent::Occluded(true)` 并放行 `RedrawRequested`（保持
+     `FrameCallbackState::Requested`），窗口恢复收到 `wl_callback::done` 时发
+     `WindowEvent::Occluded(false)` 并重绘。
+  2. `crates/app`：`Terminator::logic()` 接管全隐藏/遮挡态的零 GPU 逻辑帧（IPC、PTY 排水、
+     reconnect/close_exited，无非视觉 deadline 时零唤醒）；`windows::render` 将 `occluded`
+     与 `minimized` 合并报送 `cadence::viewport_hidden`；`ipc::server` 走无心跳钳的单遍唤醒；
+     `main.rs` PTY 唤醒按目标时间戳 `NEXT_WAKE_MS` 去重，避免节流窗内重复发 `UserEvent`。
+- **实测（2026-12-18，release，隔离 headless sway）**：
+  - 回归门 `scripts/bin/e2e-wayland-cpu.sh`（W1–W4）在 `native`（Intel Graphics LNL Vulkan）
+    与 `gl`（pixman + llvmpipe）均全绿：隐藏态空转主线程 `99.4–100.0% → 0.0%`（0 帧），
+    隐藏态 60Hz spinner 主线程 `97.0–100.0% → 0.0%`（总进程 `0.25–0.5%`，0 帧），隐藏态
+    `ctl list/send/capture` 从 5s 超时恢复为毫秒级响应，切回工作区后正常恢复出帧。
+  - 可见态 100Hz spinner（Intel Vulkan、`TERMINATOR_FRAME_FLOOR_MS=0`、同为 ~61fps）：
+    主线程 avg `73.0%`（max1s `74.0%`）→ `10.2%`（max1s `11.9%`）。
+  - X11 `e2e-idle-cpu.sh` release 门全绿（S1/S1b/S7/S15 均 0.0%/0 帧、wake 13ms、S14 main avg 0.4%）。
+
+## 可见稳态 CPU 压至 < 1%（2026-12-18）
+- **根因**：
+  1. **光标闪烁边界提前唤醒三连帧**：`screen.rs` 将 `cadence::next_deadline` 的裸等待直接交给
+     `egui::Context::request_repaint_after_for`，而 egui 会扣除 `predicted_dt`（~16.67ms），导致每个
+     1.2s/0.8s 闪烁边界提前 ~16.7ms 醒来、画一帧无变化帧并连发 3–4 帧（可见空闲 3.0–3.4 fps 而非
+     1.0 fps；并在活跃输出期额外注入 +2.2–2.5 fps 无预算帧）。
+  2. **视觉动画截止时间绕过调速器 + 默认目标无余量**：活跃输出期间闪烁边界直接插队打断调速器帧地板；
+     硬件默认 `DEFAULT_CPU_TARGET_PCT = 1.0%` 贴着 1% 上限运行，叠加 `pty-reader` 与驱动开销后稳态总进程
+     CPU 落在 `1.5–1.83%`。
+  3. **高密度 TUI 单格重复排版与空背景行分配**：`grid::row_shapes` 对每个非空单元格（含 `" "` 空格和
+     bold 二次绘制）逐格调用 `ink::shape` 分配 `String`/`LayoutJob` 并抢 `ctx.fonts_mut` 写锁；
+     `bg_runs` 对无背景色的平坦行仍逐行分配并三遍扫描；`vt-pane` 的 `pty-reader` 每 pane 使用
+     `poll(..., 200ms)` 定时空醒（每 pane 5 次/秒）。
+- **优化**：
+  1. `crates/app/src/render/cadence.rs` + `screen.rs` + `main.rs`：新增 `cadence::deadline_wake`
+     （`wait + predicted_dt + 2ms` 补偿 egui 扣除，确保一次唤醒跨过边界）与
+     `cadence::visual_deadline_floor` / `next_deadline_paced`（仅在无人交互且调速器开启时将
+     `cursor_blink`/`blink_text` 视觉边界钳至 `budget_floor`，不延误 `retry_at`/`reconnect_at`/`exited_seen`
+     和交互手势）。拆分原单测至 `cadence/tests.rs`。
+  2. `crates/app/src/render/ink.rs` + `grid.rs` + `row_cache/mesh.rs` + `bg_runs/merge.rs`：
+     `ink` 缓存以 `Color32::PLACEHOLDER` 排版的颜色无关单格 `Arc<Galley>`（按 `(ctx_id, ppp, atlas_size)`
+     失效，ASCII `0x21..=0x7e` 走平表、非 ASCII 走有界哈希表，空格 `" "` 直接短路返回 `None`，bold 复用同一
+     `Arc<Galley>`）；`mesh::bake` 预留顶点数/索引数容量；`bg_runs` 对无背景/选区/反色行零分配快速跳过。
+  3. `crates/vt-pane/src/task/stop_pipe.rs` + `task.rs` + `term.rs`：`pty-reader` 改用自管道
+     `poll([master_fd, stop_rx], -1)` 消除所有空闲定时唤醒并实现微秒级停读；`term.rs` 增加 ASCII 宽度与无样式空格短路。
+  4. `crates/app/src/render/stats.rs`：硬件默认 `DEFAULT_CPU_TARGET_PCT` 从 `1.0` 调为 `0.6%`（软件适配器保持
+     `0.3%`，`TERMINATOR_CPU_TARGET_PCT` 显式覆盖与 900ms 交互 60/30fps 窗口不变）。
+- **实测（2026-12-18，release，原生 Intel Graphics LNL Vulkan，隔离 headless sway，光标闪烁开启、默认参数）**：
+  | 负载（可见态） | 优化前 proc avg / max1s | 优化后 proc avg / max1s | 优化后 main avg / max1s | fps |
+  | --- | --- | --- | --- | --- |
+  | A. 可见空闲（闪烁开） | 0.50% / 1.00%（3.0–3.4 fps） | **0.20–0.33%** / 1.00% | **0.17–0.20%** / 1.00% | **1.0** |
+  | B. 10Hz spinner | 1.50% / 3.00%（7.8–8.7 fps） | **0.50–0.67%** / 1.00% | **0.33–0.50%** / 1.00% | 2.7–3.3 |
+  | C. 60Hz spinner | 1.83% / 4.00%（6.7–8.0 fps） | **0.67%** / 1.00% | **0.50%** / 1.00% | 2.1–2.5 |
+  | D. 35 行彩色 TUI 10Hz | 1.67% / 3.00%（pass 1.3–1.6ms） | **0.50%** / 1.00% | **0.50%** / 1.00% | 1.7–2.2 |
+- **门禁**：`e2e-wayland-cpu.sh` 扩展 W5（可见空闲闪烁 `max_fps <= 1.5` + native `< 1%`）与 W6（可见 10Hz spinner
+  `< 1%`），native 与 gl 均 W1–W6 全绿；X11 `e2e-idle-cpu.sh`（S1–S15 含 8-pane 0.0%）、`e2e-bg-seams.sh`、
+  `e2e-cjk.sh` 全绿。

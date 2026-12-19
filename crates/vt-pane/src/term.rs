@@ -129,18 +129,18 @@ fn cell_data_into(cell: &CellIteration<'_, '_>, out: &mut CellData, selected: bo
     // unmodified) both end up as "" without allocating.
     out.text.clear();
     let _ = cell.graphemes_utf8(&mut out.text);
-    out.wide = out
-        .text
-        .chars()
-        .next()
-        .is_some_and(|c| c.width().unwrap_or(1) > 1);
+    out.wide = !out.text.is_ascii()
+        && out
+            .text
+            .chars()
+            .next()
+            .is_some_and(|c| c.width().unwrap_or(1) > 1);
     let styled = cell.has_styling().unwrap_or(false);
-    // An empty, unstyled cell carries no ink, so its fg color cannot be
-    // observed: the renderer paints ink only for non-empty text, and an
-    // inverse-video cell's background falls back to `default_fg` whether
-    // or not `fg` is None. Skip the FFI call; bg stays unconditional
-    // (BCE background of erased cells).
-    out.fg = if out.text.is_empty() && !styled {
+    // An empty or plain-space unstyled cell carries no ink, so its fg color
+    // cannot be observed: the renderer paints ink only for non-blank text,
+    // and an inverse-video cell sets `styled == true`. Skip the FFI call; bg
+    // stays unconditional (BCE background of erased cells).
+    out.fg = if (out.text.is_empty() || out.text == " ") && !styled {
         None
     } else {
         cell.fg_color().ok().flatten().map(Color::from)
