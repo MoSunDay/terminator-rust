@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
@@ -40,12 +40,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Error backoff after a failed `accept` (a genuine error, not a wakeup).
 const POLL: Duration = Duration::from_millis(50);
-/// `poll(2)` timeout of the idle accept wait: the stop flag is re-checked
-/// once per second instead of every 50 ms, which removes the last busy
-/// loop from the listener thread (~0.2% of a core on the sandbox host).
-/// A pending connection wakes `poll` immediately, so request latency is
-/// unchanged.
-const IDLE_POLL_MS: libc::c_int = 1000;
+/// `poll(2)` timeout of the idle accept wait: `-1` sleeps indefinitely with
+/// zero periodic wakeups (`Drop` wakes it via a throwaway connect).
+const IDLE_POLL_MS: libc::c_int = -1;
 
 /// One client request plus the channel its answer goes back on. Migration
 /// attachments ride along: `fds` (one adopted PTY per depth-first leaf)
@@ -59,22 +56,21 @@ pub(crate) struct Command {
 
 /// Running control socket: the UI-side inbox plus the listener thread.
 pub struct Ipc {
-    rx: Receiver<Command>,
+    rx: Option<Receiver<Command>>,
     sock: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// Socket path policy: `$TERMINATOR_SOCK` when set (bind exactly there),
-/// else `ipc.sock` under the runtime dir (`$XDG_RUNTIME_DIR/terminator-rust`,
-/// falling back to the config root; created best-effort by
-/// [`paths::runtime_dir`]).
-pub fn socket_path() -> PathBuf {
-    if let Some(p) = std::env::var_os(ipc_proto::ENV_SOCKET) {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+impl Ipc {
+    /// Bound Unix socket path for injecting `TERMINATOR_SOCK` into child PTYs.
+    pub fn sock_path(&self) -> &Path {
+        &self.sock
     }
+}
+
+/// Default shared socket path under the runtime dir (`$XDG_RUNTIME_DIR/terminator-rust`).
+fn default_socket_path() -> PathBuf {
     paths::runtime_dir().join("ipc.sock")
 }
 
@@ -103,7 +99,8 @@ fn bind_at(path: &Path) -> Option<UnixListener> {
         warn!("ipc: {} in use by a live instance", path.display());
         return None;
     }
-    if path.exists() {
+    // Use symlink_metadata (not exists) so dangling symlinks are also removed.
+    if std::fs::symlink_metadata(path).is_ok() {
         let _ = std::fs::remove_file(path);
     }
     let listener = bind_private(path)
@@ -132,7 +129,7 @@ pub fn start(ctx: &egui::Context) -> Option<Ipc> {
             candidates.push(PathBuf::from(p));
         }
     }
-    candidates.push(socket_path());
+    candidates.push(default_socket_path());
     candidates.push(paths::runtime_dir().join(format!("ipc-{}.sock", std::process::id())));
     candidates.dedup();
     for path in candidates {
@@ -151,10 +148,8 @@ pub(crate) fn start_at(path: PathBuf, ctx: &egui::Context) -> Option<Ipc> {
     let listener = bind_at(&path)?;
     let (tx, rx) = mpsc::channel::<Command>();
     let stop = Arc::new(AtomicBool::new(false));
-    // Later-spawned local panes inherit the env (pty.rs passes the parent
-    // environment through), so shell helpers can find the control socket.
-    // Set it before anything else spawns so no pane can race past it.
-    std::env::set_var(ipc_proto::ENV_SOCKET, &path);
+    // Child panes receive `TERMINATOR_SOCK` explicitly via `SessionOpts::env`
+    // (avoiding multithreaded `std::env::set_var` UB).
     let spawned = thread::Builder::new()
         .name("ipc-socket".to_string())
         .spawn({
@@ -169,7 +164,7 @@ pub(crate) fn start_at(path: PathBuf, ctx: &egui::Context) -> Option<Ipc> {
     };
     info!("ipc: control socket at {}", path.display());
     Some(Ipc {
-        rx,
+        rx: Some(rx),
         sock: path,
         stop,
         thread: Some(thread),
@@ -199,8 +194,13 @@ fn wait_readable(listener: &UnixListener, timeout_ms: libc::c_int) {
 /// `accept` never sleeps) — an idle app pays one syscall per second and
 /// `Drop` wakes it with a throwaway connect.
 fn listen(listener: UnixListener, tx: Sender<Command>, stop: Arc<AtomicBool>, ctx: egui::Context) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         wait_readable(&listener, IDLE_POLL_MS);
+        // Re-check immediately after poll wakes so Drop's throwaway wake
+        // connection is never accepted or served.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => serve(stream, &tx, &ctx),
             // Spurious readiness: the next `poll` re-arms the wait.
@@ -240,31 +240,43 @@ fn serve(stream: UnixStream, tx: &Sender<Command>, ctx: &egui::Context) {
 /// fds already received are closed by the drop on those paths, and stray
 /// fds on a non-migration request are dropped with a warning.
 fn read_request(stream: &UnixStream) -> Option<(ipc_proto::Request, Vec<OwnedFd>, Vec<u8>)> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let mut first = [0u8; RECV_CHUNK];
     let (n, fds) =
         fd::recv_with_fds(stream, &mut first, ipc_proto::migrate::MAX_MIGRATE_PANES).ok()?;
     let mut data = first[..n].to_vec();
     let mut pos = 0usize;
-    // Header line: scan for '\n', plain-reading more as needed. Ancillary
-    // data only ever arrives with the first message.
+    let mut scan_from = 0usize;
+    // Header line: incremental O(N) scan for '\n' (never re-scanning bytes
+    // already checked on earlier chunks).
     let nl = loop {
-        if let Some(i) = data[pos..].iter().position(|&b| b == b'\n') {
-            break pos + i;
+        if let Some(i) = data[scan_from..].iter().position(|&b| b == b'\n') {
+            break scan_from + i;
         }
+        scan_from = data.len();
         if data.len() - pos > MAX_LINE {
             return None;
         }
         let want = data.len() - pos + 1;
-        let mut scan = pos;
-        if !fill_exact(stream, &mut data, &mut scan, want) {
+        let mut cur = pos;
+        if !fill_exact(stream, &mut data, &mut cur, want, deadline) {
             return None;
         }
     };
+    if nl - pos > MAX_LINE {
+        return None;
+    }
     let line = std::str::from_utf8(&data[pos..nl]).ok()?;
     pos = nl + 1;
     let req: ipc_proto::Request = serde_json::from_str(line.trim_end()).ok()?;
     let leaves = match &req {
-        ipc_proto::Request::TabOffer { tab } => ipc_proto::migrate::leaf_count(&tab.root),
+        ipc_proto::Request::TabOffer { tab } => {
+            let n = ipc_proto::migrate::leaf_count(&tab.root);
+            if n == 0 || n > ipc_proto::migrate::MAX_MIGRATE_PANES {
+                return None;
+            }
+            n
+        }
         _ => {
             if !fds.is_empty() {
                 warn!(
@@ -275,35 +287,53 @@ fn read_request(stream: &UnixStream) -> Option<(ipc_proto::Request, Vec<OwnedFd>
             return Some((req, Vec::new(), Vec::new()));
         }
     };
-    // Snapshot blocks in wire form (4-byte LE length + bytes per leaf),
-    // forwarded verbatim for `migrate::decode_payload`; capped overall so
-    // a bogus length cannot drive a multi-GiB buffer.
-    let payload_start = pos;
+    // Move the leftover post-header bytes into `payload` once before streaming
+    // the remaining snapshot blocks directly into `payload` (no 32 MiB copy).
+    let mut payload = data.split_off(pos);
+    let mut ppos = 0usize;
     for _ in 0..leaves {
-        if !fill_exact(stream, &mut data, &mut pos, 4) {
+        if !fill_exact(stream, &mut payload, &mut ppos, 4, deadline) {
             return None;
         }
-        let len =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos - payload_start + len > ipc_proto::migrate::MAX_MIGRATE_PAYLOAD {
+        let len = u32::from_le_bytes([
+            payload[ppos],
+            payload[ppos + 1],
+            payload[ppos + 2],
+            payload[ppos + 3],
+        ]) as usize;
+        ppos += 4;
+        if ppos
+            .checked_add(len)
+            .is_none_or(|end| end > ipc_proto::migrate::MAX_MIGRATE_PAYLOAD)
+        {
             return None;
         }
-        if !fill_exact(stream, &mut data, &mut pos, len) {
+        if !fill_exact(stream, &mut payload, &mut ppos, len, deadline) {
             return None;
         }
-        pos += len;
+        ppos += len;
     }
-    Some((req, fds, data[payload_start..pos].to_vec()))
+    payload.truncate(ppos);
+    Some((req, fds, payload))
 }
 
 /// Plain-read continuation (no fds past the first chunk) until at least
-/// `want` bytes are buffered past `pos`; `false` on EOF, error or timeout.
-/// `EINTR` is retried; chunked reads keep memory bounded for big payloads.
-fn fill_exact(stream: &UnixStream, data: &mut Vec<u8>, pos: &mut usize, want: usize) -> bool {
-    // `Read` is implemented for `&UnixStream`, so a shared reborrow reads.
+/// `want` bytes are buffered past `pos`; `false` on EOF, error or total
+/// request deadline expiry. `EINTR` is retried; chunked reads keep memory
+/// bounded for big payloads.
+fn fill_exact(
+    stream: &UnixStream,
+    data: &mut Vec<u8>,
+    pos: &mut usize,
+    want: usize,
+    deadline: Instant,
+) -> bool {
     let mut rd = stream;
     while data.len() - *pos < want {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         let mut chunk = [0u8; 8192];
         match rd.read(&mut chunk) {
             Ok(0) => return false,
@@ -348,7 +378,16 @@ fn forward(
 
 /// Service pending requests on the UI thread; called once per frame.
 pub fn drain(ipc: &mut Ipc, data: &mut crate::state::Data) {
-    while let Ok(cmd) = ipc.rx.try_recv() {
+    if data.ipc_sock.is_none() {
+        data.ipc_sock = Some(ipc.sock.clone());
+    }
+    if data.sess.ipc_sock.is_none() {
+        data.sess.ipc_sock = Some(ipc.sock.clone());
+    }
+    let Some(rx) = ipc.rx.as_ref() else {
+        return;
+    };
+    while let Ok(cmd) = rx.try_recv() {
         // Only state-MUTATING requests open the interaction latch: Notice
         // / Write / MigrateOut / TabOffer alter user-visible state, so the
         // CPU governor must not budget their response frame away. List and
@@ -370,9 +409,11 @@ pub fn drain(ipc: &mut Ipc, data: &mut crate::state::Data) {
 
 impl Drop for Ipc {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Wake the poll (best-effort: the 1 s timeout would end it anyway);
-        // the throwaway connection is never served — the loop sees `stop`.
+        self.stop.store(true, Ordering::Release);
+        // Drop the inbox FIRST so any in-flight `forward()` sees its reply
+        // channel disconnect immediately instead of stalling `t.join()` for 5s.
+        drop(self.rx.take());
+        // Wake the poll; the throwaway connection is never served — `listen` sees `stop`.
         let _ = UnixStream::connect(&self.sock);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -429,6 +470,8 @@ mod tests {
     /// promptly (the real UI thread would `drain` it within 50 ms).
     fn take(ipc: &Ipc) -> Command {
         ipc.rx
+            .as_ref()
+            .expect("ipc inbox open")
             .recv_timeout(Duration::from_secs(2))
             .expect("request forwarded to the UI inbox")
     }
@@ -531,5 +574,22 @@ mod tests {
         let cmd = take(&ipc);
         assert!(matches!(cmd.req, ipc_proto::Request::List));
         let _ = cmd.reply.send(ipc_proto::Response::err("test"));
+    }
+
+    #[test]
+    fn drop_while_request_is_waiting_returns_promptly_without_5s_stall() {
+        let path = tmpsock("drop-inflight");
+        let ipc = start_at(path.clone(), &egui::Context::default()).expect("start_at binds");
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(b"{\"cmd\":\"list\"}\n").unwrap();
+        // Wait until listener has queued the command and is blocked in `forward()`.
+        thread::sleep(Duration::from_millis(40));
+        let t0 = Instant::now();
+        drop(ipc);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Ipc::drop stalled for {elapsed:?} waiting on in-flight forward()"
+        );
     }
 }

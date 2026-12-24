@@ -11,10 +11,27 @@ use std::path::PathBuf;
 
 use crate::procfs::{pick_db, ProcRow};
 
-/// fd flavor of `proc_pidfdinfo` filling a `proc_vnodepathinfo`
-/// (sys/proc_info.h fd-flavor enum) — the one constant libc does not
-/// export.
+/// fd flavor of `proc_pidfdinfo` filling a `vnode_fdinfowithpath`
+/// (`sys/proc_info.h` `PROC_PIDFDVNODEPATHINFO = 2`) — not exported by libc.
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+/// Mirror of XNU `struct proc_fileinfo` (`<sys/proc_info.h>`, 24 bytes).
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+/// Mirror of XNU `struct vnode_fdinfowithpath` (`<sys/proc_info.h>`), the
+/// actual payload returned by `proc_pidfdinfo(..., PROC_PIDFDVNODEPATHINFO)`.
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: ProcFileInfo,
+    pvip: libc::vnode_info_path,
+}
 
 /// Every process this uid may inspect as one row, pid order. Processes
 /// owned by other users fail `proc_pidinfo` with EPERM and drop out.
@@ -42,14 +59,14 @@ pub fn proc_table() -> Vec<ProcRow> {
         .collect()
 }
 
-/// Vnode paths of every fd whose path ends with "opencoder.db", handed
-/// to the shared pick_db for the single-store rule.
+/// Vnode paths of every fd whose filename is `opencoder.db`, handed to
+/// the shared `pick_db` for the single-store rule.
 pub fn find_db(pid: i32) -> Result<Option<PathBuf>, String> {
     let links: Vec<PathBuf> = list_fds(pid)
         .into_iter()
         .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
         .filter_map(|fd| vnode_path(pid, fd.proc_fd))
-        .filter(|p| p.to_string_lossy().ends_with("opencoder.db"))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("opencoder.db"))
         .collect();
     pick_db(links)
 }
@@ -74,31 +91,39 @@ pub fn cwd_of(pid: i32) -> PathBuf {
     PathBuf::from(cstr(pvi.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>()))
 }
 
-/// All pids on the system. The sizing call (NULL buffer) reports the
-/// needed BYTES; the fill call reports how many pids it wrote. Any 0/-1
-/// return means "no table" (empty Vec).
+/// All pids on the system. Per XNU `libproc`, `proc_listallpids(NULL, 0)`
+/// returns the PID COUNT (not bytes), while the fill call accepts a byte
+/// buffer size and returns the number of PIDs written.
 fn list_all_pids() -> Vec<i32> {
-    let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let Some(cap) = positive_capacity(bytes) else {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
         return Vec::new();
-    };
+    }
+    let cap = (count as usize).saturating_add(32);
     let mut buf: Vec<i32> = vec![0; cap];
-    let filled = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    let buf_bytes = (cap * std::mem::size_of::<i32>()) as libc::c_int;
+    let filled =
+        unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast::<libc::c_void>(), buf_bytes) };
     if filled <= 0 {
         return Vec::new();
     }
-    buf.truncate(filled as usize);
+    buf.truncate((filled as usize).min(cap));
     buf
 }
 
 /// The fd table of `pid`; each entry carries the fd number and its type.
+/// `proc_pidinfo(..., PROC_PIDLISTFDS, ...)` reports and accepts BYTES.
 fn list_fds(pid: i32) -> Vec<libc::proc_fdinfo> {
     let bytes =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    let elem = std::mem::size_of::<libc::proc_fdinfo>();
-    let Some(cap) = positive_capacity(bytes).map(|n| n / elem) else {
+    if bytes <= 0 {
         return Vec::new();
-    };
+    }
+    let elem = std::mem::size_of::<libc::proc_fdinfo>();
+    let cap = ((bytes as usize) / elem).saturating_add(32);
+    if cap == 0 {
+        return Vec::new();
+    }
     let mut buf: Vec<libc::proc_fdinfo> = vec![
         libc::proc_fdinfo {
             proc_fd: 0,
@@ -106,37 +131,37 @@ fn list_fds(pid: i32) -> Vec<libc::proc_fdinfo> {
         };
         cap
     ];
+    let buf_bytes = (cap * elem) as libc::c_int;
     let filled = unsafe {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDLISTFDS,
             0,
             buf.as_mut_ptr().cast::<libc::c_void>(),
-            bytes,
+            buf_bytes,
         )
     };
     if filled <= 0 {
         return Vec::new();
     }
-    buf.truncate(filled as usize / elem);
+    buf.truncate(((filled as usize) / elem).min(cap));
     buf
 }
 
 /// Path behind one vnode fd, None when the query comes back short.
 fn vnode_path(pid: i32, fd: i32) -> Option<PathBuf> {
-    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let mut vfi: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
     let filled = unsafe {
         libc::proc_pidfdinfo(
             pid,
             fd,
             PROC_PIDFDVNODEPATHINFO,
-            &mut vpi as *mut _ as *mut libc::c_void,
+            &mut vfi as *mut _ as *mut libc::c_void,
             size,
         )
     };
-    (filled == size)
-        .then(|| PathBuf::from(cstr(vpi.pvi_cdir.vip_path.as_ptr().cast::<libc::c_char>())))
+    (filled == size).then(|| PathBuf::from(cstr(vfi.pvip.vip_path.as_ptr().cast::<libc::c_char>())))
 }
 
 /// NUL-terminated C string field (kernel-strlcpy'd, so always terminated)
@@ -148,13 +173,6 @@ fn cstr(field: *const libc::c_char) -> String {
     unsafe { CStr::from_ptr(field) }
         .to_string_lossy()
         .into_owned()
-}
-
-/// i32 element capacity behind a libproc byte count; None when the call
-/// failed (0/-1) or the buffer would be empty.
-fn positive_capacity(bytes: libc::c_int) -> Option<usize> {
-    let cap = (bytes as usize) / std::mem::size_of::<i32>();
-    (bytes > 0 && cap > 0).then_some(cap)
 }
 
 #[cfg(all(test, target_os = "macos"))]

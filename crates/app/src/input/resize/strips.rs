@@ -25,6 +25,12 @@ fn screen_pointer(ui: &Ui) -> Option<Pos2> {
 /// being registered last they sit on top of everything, so a press on a
 /// strip is stolen from chrome/panes automatically (widget hit-test).
 pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>) {
+    // Maximized windows cannot be edge-resized: clear any lingering gesture and
+    // skip registering strips so hover cursors and edge clicks stay normal.
+    if ui.input(|i| i.viewport().maximized == Some(true)) {
+        *gesture = None;
+        return;
+    }
     // Polled once per frame while a gesture is live: on X11 this is
     // its ground truth; where unavailable the event path stands in.
     let polled = gesture
@@ -74,8 +80,8 @@ pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>
         ),
         (
             Rect::from_min_max(
-                pos2(win.right() - CORNER, win.top()),
-                pos2(win.right(), win.top() + CORNER),
+                pos2(win.right() - EDGE, win.top()),
+                pos2(win.right(), win.top() + EDGE),
             ),
             R::NorthEast,
         ),
@@ -94,7 +100,6 @@ pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>
             R::SouthEast,
         ),
     ];
-    let maximized = ui.input(|i| i.viewport().maximized == Some(true));
     for (k, (rect, dir)) in edges.into_iter().chain(corners).enumerate() {
         // Ids are salted by window: egui interaction state is global
         // across immediate viewports, an unsalted id would let window
@@ -104,7 +109,7 @@ pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>
             Id::new("edge_resize").with(win_id).with(k),
             Sense::DRAG,
         );
-        if resp.drag_started_by(egui::PointerButton::Primary) && !maximized {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             let origin = ui.input(|i| {
                 (
                     i.pointer.press_origin(),
@@ -147,8 +152,14 @@ pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>
     // `request_repaint()` arms; ROOT also covers a gesture on a
     // secondary window (windows render inside the root pass).
     if gesture.is_some() {
-        cadence::request_soon_single_pass(ui.ctx());
         if let (Some(g), Some(p)) = (gesture.as_ref(), polled) {
+            if !p.primary_down {
+                // Check release BEFORE issuing another resize so releasing the
+                // mouse never sends one extra stale resize command.
+                *gesture = None;
+                return;
+            }
+            cadence::request_soon_single_pass(ui.ctx());
             let ppp = ui.input(|i| i.pixels_per_point()).max(0.01);
             let now = pos2(p.x / ppp, p.y / ppp);
             let r = resized_rect(g, now);
@@ -157,13 +168,9 @@ pub fn strips(ui: &mut Ui, win_id: u64, win: Rect, gesture: &mut Option<Gesture>
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size()));
-            if !p.primary_down {
-                // The button came up (the release event may be gone):
-                // end the gesture here, nothing follows the pointer.
-                *gesture = None;
-            }
             return;
         }
+        cadence::request_soon_single_pass(ui.ctx());
     }
     // Event-driven fallback (no X11: Wayland, tests): apply while the
     // strip drag is live, terminate on release or a hopeless escape.

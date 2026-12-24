@@ -3,18 +3,27 @@
 //! The UI layer never touches libghostty types directly; it consumes
 //! [`Frame`] values produced from a render-state snapshot.
 
+mod cell_ffi;
+mod cell_text;
+mod rows;
+
+pub use cell_text::CellText;
+pub use rows::{FrameRows, RowCells};
+
+use libghostty_vt::ffi;
 use libghostty_vt::render::{
     CellIteration, CellIterator, Dirty, RenderState, RowIteration, RowIterator, Snapshot,
 };
+use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::style::RgbColor;
 use libghostty_vt::Terminal;
-use unicode_width::UnicodeWidthChar;
 
 /// One grid cell, fully resolved to plain data.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CellData {
-    /// Grapheme text (may be multi-codepoint; empty for blank cells).
-    pub text: String,
+    /// Grapheme text stored inline up to 14 UTF-8 bytes (0 heap allocs for
+    /// ASCII, CJK, symbols, and emojis).
+    pub text: CellText,
     /// Cell-wide (double-width CJK etc.): wide cells are followed by
     /// a trailing empty cell; renderers should skip the tail.
     pub wide: bool,
@@ -43,6 +52,7 @@ pub struct Color {
 }
 
 impl From<RgbColor> for Color {
+    #[inline]
     fn from(c: RgbColor) -> Self {
         Color {
             r: c.r,
@@ -53,6 +63,7 @@ impl From<RgbColor> for Color {
 }
 
 impl From<Color> for RgbColor {
+    #[inline]
     fn from(c: Color) -> Self {
         RgbColor {
             r: c.r,
@@ -84,103 +95,392 @@ pub struct Frame {
     pub default_fg: Color,
     pub default_bg: Color,
     pub cursor_color: Option<Color>,
-    pub cells: Vec<Vec<CellData>>,
+    pub cells: FrameRows,
     /// Some cell carries the blink attribute: the renderer must keep
     /// scheduling blink edges for this pane even without new output.
     pub has_blink: bool,
     /// Per-row generation, bumped exactly when that row's cells were
     /// rewritten (dirty-row patch, full rebuild or defensive blanking).
-    /// A render-side row cache keys each row on its own gen so one
-    /// changed row no longer repaints the whole pane. Always >= 1 once
-    /// built (0 only in a `Frame::default()`), so an all-zero entry can
-    /// never falsely match.
     pub row_gens: Vec<u64>,
+    /// Per-row flag indicating whether any cell in that viewport row is
+    /// currently selected, so selection-span invalidation stays exact across
+    /// scrolls, resizes, and multi-line soft-wrapped selections.
+    pub row_has_selection: Vec<bool>,
+    /// Per-row 64-bit content hash (text + style + colors + selection) enabling
+    /// content-addressed row-mesh reuse across 1-line terminal scrolls.
+    pub row_hashes: Vec<u64>,
+    /// Per-row 64-bit background hash (only fields affecting `bg_runs`).
+    pub bg_hashes: Vec<u64>,
+    /// Per-row soft-wrap flags and hyperlink hint (cached from `raw_row` during
+    /// snapshot so `links::at_frame` scans wrapped URLs with zero FFI).
+    pub row_wrapped: Vec<bool>,
+    pub row_wrap_cont: Vec<bool>,
+    pub row_has_hyperlink: Vec<bool>,
+    /// Frame-level background hash folded from `bg_hashes` + frame defaults:
+    /// lets the renderer skip `bg_runs` entirely on text-only edits.
+    pub bg_hash: u64,
 }
 
-/// Reset a cached cell for reuse: keeps the text buffer's allocation
-/// (ghostty writes the next grapheme cluster straight back into it) and
-/// drops every derived field, i.e. the in-place twin of
-/// `CellData::default()`.
-///
-/// In-place updates need this because a cell that lost its text/style
-/// between two frames must not keep the stale flags of the previous one.
-fn reset_cell(out: &mut CellData) {
-    let text = std::mem::take(&mut out.text);
-    *out = CellData {
-        text,
-        ..CellData::default()
-    };
-}
-
-/// Fill one grid cell from the current cell iteration, in place.
-///
-/// `selected` is the cell's column inside the row-local selection range
-/// (see [`rebuild_row`]): the engine answers that range once per row, so
-/// no per-cell `is_selected()` FFI call is needed.
-///
-/// PERF: on the in-place path the only allocations left are (a) the text
-/// buffer of a cell that needs more room than before (the cluster is
-/// written into the existing `String`, which keeps its capacity) and (b)
-/// nothing else - every other field is a plain copy. An all-background
-/// cell costs 2 FFI calls (graphemes + bg) instead of 5.
-fn cell_data_into(cell: &CellIteration<'_, '_>, out: &mut CellData, selected: bool) {
-    // clear() first: an empty cell (graphemes_utf8 writes len 0 and keeps
-    // the buffer) and the error path (the C API leaves the buffer
-    // unmodified) both end up as "" without allocating.
-    out.text.clear();
-    let _ = cell.graphemes_utf8(&mut out.text);
-    out.wide = !out.text.is_ascii()
-        && out
-            .text
-            .chars()
-            .next()
-            .is_some_and(|c| c.width().unwrap_or(1) > 1);
-    let styled = cell.has_styling().unwrap_or(false);
-    // An empty or plain-space unstyled cell carries no ink, so its fg color
-    // cannot be observed: the renderer paints ink only for non-blank text,
-    // and an inverse-video cell sets `styled == true`. Skip the FFI call; bg
-    // stays unconditional (BCE background of erased cells).
-    out.fg = if (out.text.is_empty() || out.text == " ") && !styled {
-        None
-    } else {
-        cell.fg_color().ok().flatten().map(Color::from)
-    };
-    out.bg = cell.bg_color().ok().flatten().map(Color::from);
-    out.selected = selected;
-    if styled {
-        if let Ok(style) = cell.style() {
-            out.bold = style.bold;
-            out.italic = style.italic;
-            out.faint = style.faint;
-            out.blink = style.blink;
-            out.invisible = style.invisible;
-            out.inverse = style.inverse;
-            out.underline = !matches!(style.underline, libghostty_vt::style::Underline::None);
-            out.strikethrough = style.strikethrough;
-        }
+impl Frame {
+    /// Exact inclusive `(min_y, max_y)` viewport row span containing at least
+    /// one selected cell, or `None` when no cell is selected.
+    pub fn selection_span(&self) -> Option<(u32, u32)> {
+        let first = self.row_has_selection.iter().position(|&s| s)?;
+        let last = self.row_has_selection.iter().rposition(|&s| s)?;
+        Some((first as u32, last as u32))
     }
 }
 
-/// Rebuild ONE cached grid row in place from the row iteration at its
-/// current position, padding/trimming to `cols` cells.
-///
-/// `row.selection()` is a single FFI call for the whole row's selected
-/// column range (`None` = nothing selected in this row), replacing one
-/// `is_selected()` call per cell. Cells the engine does not report are
-/// reset to blank, so a rebuilt row never keeps stale text.
-///
-/// Returns whether the row holds a blinking cell, letting the caller
-/// maintain [`Frame::has_blink`] without a grid-wide scan.
+#[derive(Clone, Copy, Default)]
+struct ResolvedStyle {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    blink: bool,
+    invisible: bool,
+    inverse: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn fx_mix(h: u64, v: u64) -> u64 {
+    (h.rotate_left(5) ^ v).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn color_u32(c: Option<Color>) -> u32 {
+    match c {
+        Some(c) => (1 << 24) | (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
+        None => 0,
+    }
+}
+
+#[inline]
+fn cell_flags_u16(c: &CellData) -> u16 {
+    u16::from(c.wide)
+        | (u16::from(c.bold) << 1)
+        | (u16::from(c.italic) << 2)
+        | (u16::from(c.faint) << 3)
+        | (u16::from(c.blink) << 4)
+        | (u16::from(c.invisible) << 5)
+        | (u16::from(c.inverse) << 6)
+        | (u16::from(c.underline) << 7)
+        | (u16::from(c.strikethrough) << 8)
+        | (u16::from(c.selected) << 9)
+}
+
+#[inline]
+fn hash_cell(row_h: u64, bg_h: u64, c: &CellData) -> (u64, u64) {
+    let flags = cell_flags_u16(c);
+    let fg_u = color_u32(c.fg);
+    let bg_u = color_u32(c.bg);
+    let mut rh = fx_mix(row_h, (u64::from(fg_u) << 32) | u64::from(bg_u));
+    rh = fx_mix(rh, u64::from(flags));
+    rh = c.text.hash_into(rh, FX_K);
+    let bh = if bg_u != 0 || c.selected || c.inverse || c.wide {
+        let bg_flags =
+            u64::from(c.wide) | (u64::from(c.selected) << 1) | (u64::from(c.inverse) << 2);
+        let inv_fg = if c.inverse { u64::from(fg_u) } else { 0 };
+        fx_mix(bg_h, (u64::from(bg_u) << 32) | (inv_fg << 3) | bg_flags)
+    } else {
+        fx_mix(bg_h, 0)
+    };
+    (rh, bh)
+}
+
+/// Recompute `row_hashes`, `bg_hashes`, and `bg_hash` for a row slice.
+pub fn hash_row(row: &[CellData]) -> (u64, u64) {
+    let mut rh = 0x9e37_79b9_7f4a_7c15u64 ^ (row.len() as u64);
+    let mut bh = 0xc2b2_ae3d_27d4_eb4fu64 ^ (row.len() as u64);
+    for c in row {
+        let (nr, nb) = hash_cell(rh, bh, c);
+        rh = nr;
+        bh = nb;
+    }
+    (rh, bh)
+}
+
+/// Fold `frame.bg_hashes` + frame defaults into `frame.bg_hash`.
+pub fn fold_frame_bg_hash(frame: &mut Frame) {
+    let mut h = fx_mix(
+        u64::from(frame.cols) | (u64::from(frame.rows) << 16),
+        (u64::from(color_u32(Some(frame.default_fg))) << 32)
+            | u64::from(color_u32(Some(frame.default_bg))),
+    );
+    for &bh in &frame.bg_hashes {
+        h = fx_mix(h, bh);
+    }
+    frame.bg_hash = h;
+}
+
+/// Populate `row_hashes`, `bg_hashes`, and `bg_hash` for a manually constructed
+/// `Frame` (tests & benchmarks).
+pub fn refresh_hashes(frame: &mut Frame) {
+    frame.row_hashes.resize(frame.cells.len(), 0);
+    frame.bg_hashes.resize(frame.cells.len(), 0);
+    for (y, row) in frame.cells.iter().enumerate() {
+        let (rh, bh) = hash_row(row);
+        frame.row_hashes[y] = rh;
+        frame.bg_hashes[y] = bh;
+    }
+    fold_frame_bg_hash(frame);
+}
+
+#[inline]
+fn reset_cell(out: &mut CellData) {
+    *out = CellData::default();
+}
+
+#[inline]
+fn apply_style(out: &mut CellData, st: ResolvedStyle) {
+    out.fg = st.fg;
+    out.bg = st.bg;
+    out.bold = st.bold;
+    out.italic = st.italic;
+    out.faint = st.faint;
+    out.blink = st.blink;
+    out.invisible = st.invisible;
+    out.inverse = st.inverse;
+    out.underline = st.underline;
+    out.strikethrough = st.strikethrough;
+}
+
+#[inline]
+fn fetch_resolved_style(cell: &CellIteration<'_, '_>, palette: &[RgbColor; 256]) -> ResolvedStyle {
+    // Single FFI call (`cell.style()`): fg/bg are resolved directly from the
+    // snapshot palette, eliminating two extra per-style-miss FFI calls.
+    let Ok(style) = cell.style() else {
+        return ResolvedStyle::default();
+    };
+    ResolvedStyle {
+        fg: cell_ffi::resolve_style_color(style.fg_color, palette),
+        bg: cell_ffi::resolve_style_color(style.bg_color, palette),
+        bold: style.bold,
+        italic: style.italic,
+        faint: style.faint,
+        blink: style.blink,
+        invisible: style.invisible,
+        inverse: style.inverse,
+        underline: !matches!(style.underline, libghostty_vt::style::Underline::None),
+        strikethrough: style.strikethrough,
+    }
+}
+
+const STYLE_CACHE_SLOTS: usize = 8;
+
+#[inline]
+fn lookup_style_cached(
+    last_style: &mut (u16, ResolvedStyle),
+    cache: &mut [(u16, ResolvedStyle); STYLE_CACHE_SLOTS],
+    next_slot: &mut usize,
+    sid: u16,
+    cell: &CellIteration<'_, '_>,
+    palette: &[RgbColor; 256],
+) -> ResolvedStyle {
+    if sid == 0 {
+        return ResolvedStyle::default();
+    }
+    if last_style.0 == sid {
+        return last_style.1;
+    }
+    for &(cached_sid, st) in cache.iter() {
+        if cached_sid == sid {
+            *last_style = (sid, st);
+            return st;
+        }
+    }
+    let st = fetch_resolved_style(cell, palette);
+    let slot = *next_slot;
+    cache[slot] = (sid, st);
+    *next_slot = (slot + 1) & (STYLE_CACHE_SLOTS - 1);
+    *last_style = (sid, st);
+    st
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn cell_data_into(
+    cell: &CellIteration<'_, '_>,
+    out: &mut CellData,
+    selected: bool,
+    row_styled: bool,
+    palette: &[RgbColor; 256],
+    raw_cache: &mut [(u64, u16, u16); 128],
+    row_stamp: u16,
+    col_x: usize,
+    prev_cells: &[CellData],
+    last_style: &mut (u16, ResolvedStyle),
+    style_cache: &mut [(u16, ResolvedStyle); STYLE_CACHE_SLOTS],
+    style_next: &mut usize,
+    grapheme_scratch: &mut String,
+) {
+    let Ok(raw) = cell.raw_cell() else {
+        reset_cell(out);
+        out.selected = selected;
+        return;
+    };
+    let raw_u64 = cell_ffi::cell_as_u64(raw);
+    let slot = (raw_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) as usize;
+    let cached = raw_cache[slot];
+    if cached.1 == row_stamp && cached.0 == raw_u64 {
+        if let Some(prev) = prev_cells.get(usize::from(cached.2)) {
+            *out = prev.clone();
+            out.selected = selected;
+            return;
+        }
+    }
+    let Some((tag, cp, wide_raw, sid)) = cell_ffi::cell_multi(raw) else {
+        // Fallback to safe individual getters if batched query fails.
+        reset_cell(out);
+        out.selected = selected;
+        let tag = raw.content_tag().unwrap_or(CellContentTag::Codepoint);
+        if tag == CellContentTag::Codepoint {
+            let cp = raw.codepoint().unwrap_or(0);
+            if let Some(ch) = (cp != 0).then(|| char::from_u32(cp)).flatten() {
+                out.text.set_char(ch);
+            }
+            if cp >= 0x80 {
+                out.wide = matches!(raw.wide(), Ok(CellWide::Wide));
+            }
+        }
+        if row_styled && raw.has_styling().unwrap_or(false) {
+            apply_style(out, fetch_resolved_style(cell, palette));
+        }
+        return;
+    };
+
+    let cacheable = match tag {
+        ffi::CellContentTag::CODEPOINT => {
+            let st = if row_styled && sid != 0 {
+                lookup_style_cached(last_style, style_cache, style_next, sid, cell, palette)
+            } else {
+                ResolvedStyle::default()
+            };
+            let text = if cp == 0 {
+                CellText::EMPTY
+            } else if cp < 0x80 {
+                CellText::from_char(cp as u8 as char)
+            } else {
+                char::from_u32(cp).map_or(CellText::EMPTY, CellText::from_char)
+            };
+            *out = CellData {
+                text,
+                wide: cp >= 0x80 && wide_raw == ffi::CellWide::WIDE,
+                fg: st.fg,
+                bg: st.bg,
+                bold: st.bold,
+                italic: st.italic,
+                faint: st.faint,
+                blink: st.blink,
+                invisible: st.invisible,
+                inverse: st.inverse,
+                underline: st.underline,
+                strikethrough: st.strikethrough,
+                selected,
+            };
+            true
+        }
+        ffi::CellContentTag::CODEPOINT_GRAPHEME => {
+            let st = if row_styled && sid != 0 {
+                lookup_style_cached(last_style, style_cache, style_next, sid, cell, palette)
+            } else {
+                ResolvedStyle::default()
+            };
+            grapheme_scratch.clear();
+            let _ = cell.graphemes_utf8(grapheme_scratch);
+            let mut text = CellText::EMPTY;
+            text.set_str(grapheme_scratch);
+            *out = CellData {
+                text,
+                wide: wide_raw == ffi::CellWide::WIDE,
+                fg: st.fg,
+                bg: st.bg,
+                bold: st.bold,
+                italic: st.italic,
+                faint: st.faint,
+                blink: st.blink,
+                invisible: st.invisible,
+                inverse: st.inverse,
+                underline: st.underline,
+                strikethrough: st.strikethrough,
+                selected,
+            };
+            false
+        }
+        ffi::CellContentTag::BG_COLOR_PALETTE => {
+            let bg = raw
+                .bg_color_palette()
+                .ok()
+                .map(|idx| Color::from(palette[usize::from(idx.0)]));
+            *out = CellData {
+                bg,
+                selected,
+                ..CellData::default()
+            };
+            true
+        }
+        ffi::CellContentTag::BG_COLOR_RGB => {
+            let bg = raw.bg_color_rgb().ok().map(Color::from);
+            *out = CellData {
+                bg,
+                selected,
+                ..CellData::default()
+            };
+            true
+        }
+        _ => {
+            reset_cell(out);
+            out.selected = selected;
+            false
+        }
+    };
+    if cacheable && col_x <= usize::from(u16::MAX) {
+        raw_cache[slot] = (raw_u64, row_stamp, col_x as u16);
+    }
+}
+
+struct RowMeta {
+    blink: bool,
+    has_sel: bool,
+    row_hash: u64,
+    bg_hash: u64,
+    wrapped: bool,
+    wrap_cont: bool,
+    has_hyperlink: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rebuild_row(
     cell_it: &mut CellIterator<'static>,
     row: &RowIteration<'static, '_>,
     out: &mut Vec<CellData>,
     cols: u16,
-) -> anyhow::Result<bool> {
+    palette: &[RgbColor; 256],
+    raw_cache: &mut [(u64, u16, u16); 128],
+    row_stamp: u16,
+    grapheme_scratch: &mut String,
+) -> anyhow::Result<RowMeta> {
     let selection = row.selection()?;
+    let (row_styled, wrapped, wrap_cont, has_hyperlink) = row
+        .raw_row()
+        .ok()
+        .map(cell_ffi::row_multi)
+        .unwrap_or((true, false, false, false));
     let width = cols as usize;
     let mut blink = false;
+    let mut has_sel = false;
+    let mut last_style: (u16, ResolvedStyle) = (0, ResolvedStyle::default());
+    let mut style_cache: [(u16, ResolvedStyle); STYLE_CACHE_SLOTS] =
+        [(0, ResolvedStyle::default()); STYLE_CACHE_SLOTS];
+    let mut style_next = 0usize;
     let mut x = 0usize;
+    let mut rh = 0x9e37_79b9_7f4a_7c15u64 ^ (width as u64);
+    let mut bh = 0xc2b2_ae3d_27d4_eb4fu64 ^ (width as u64);
     let mut cells: CellIteration<'_, '_> = cell_it.update(row)?;
     while let Some(cell) = cells.next() {
         if x >= out.len() {
@@ -188,33 +488,53 @@ fn rebuild_row(
         }
         let col = x as u16;
         let selected = selection.is_some_and(|s| col >= s.start_x && col <= s.end_x);
-        reset_cell(&mut out[x]);
-        cell_data_into(cell, &mut out[x], selected);
-        blink |= out[x].blink;
+        has_sel |= selected;
+        let (head, tail) = out.split_at_mut(x);
+        cell_data_into(
+            cell,
+            &mut tail[0],
+            selected,
+            row_styled,
+            palette,
+            raw_cache,
+            row_stamp,
+            x,
+            head,
+            &mut last_style,
+            &mut style_cache,
+            &mut style_next,
+            grapheme_scratch,
+        );
+        blink |= tail[0].blink;
+        if x < width {
+            let (nr, nb) = hash_cell(rh, bh, &tail[0]);
+            rh = nr;
+            bh = nb;
+        }
         x += 1;
     }
     if out.len() < width {
         out.resize_with(width, CellData::default);
     }
-    // Grid width is `cols`; anything the engine under-reported is blank
-    // (the row may still hold the previous frame's text in those slots).
     out.truncate(width);
     for cell in out.iter_mut().skip(x) {
         reset_cell(cell);
+        let (nr, nb) = hash_cell(rh, bh, cell);
+        rh = nr;
+        bh = nb;
     }
-    Ok(blink)
+    Ok(RowMeta {
+        blink,
+        has_sel,
+        row_hash: rh,
+        bg_hash: bh,
+        wrapped,
+        wrap_cont,
+        has_hyperlink,
+    })
 }
 
 /// Iterate a snapshot into a plain `Frame`, updating `frame` IN PLACE.
-///
-/// `force_full` rebuilds every grid row (used when the caller cannot
-/// trust the engine's dirty tracking: selection, viewport scroll, theme
-/// sync, resize). Otherwise the engine's two dirty layers decide the
-/// work: a `Full` snapshot rebuilds everything, `Partial` rebuilds only
-/// the rows whose per-row flag is set, `Clean` skips the grid entirely
-/// (the scalars below are always re-read). Both layers are cleared here -
-/// they are independent, and an uncleared flag would only ever cause
-/// EXTRA work, never a stale cell.
 pub(crate) fn snapshot_frame_into(
     terminal: &mut Terminal<'static, 'static>,
     render_state: &mut RenderState<'static>,
@@ -222,10 +542,6 @@ pub(crate) fn snapshot_frame_into(
     cell_it: &mut CellIterator<'static>,
     frame: &mut Frame,
     force_full: bool,
-    // Rows the caller KNOWS changed (fresh selection span; see
-    // `task::Session::pending_rows`). When set, it is the sole truth:
-    // the engine's dirty layers are ignored (a selection change flips
-    // them to FULL wholesale) and cleared as we pass.
     pending: Option<(u32, u32)>,
 ) -> anyhow::Result<()> {
     let pending_wrap = terminal.is_cursor_pending_wrap()?;
@@ -238,29 +554,19 @@ pub(crate) fn snapshot_frame_into(
     let cursor_visible = snapshot.cursor_visible()?;
     let cursor_color = snapshot.cursor_color()?.map(Color::from);
 
-    // A different grid geometry cannot be patched row-wise: the cached
-    // cells describe another shape (and `frame.cells` is empty before the
-    // first snapshot).
     let reshape =
         frame.cells.len() != rows as usize || frame.cells.iter().any(|r| r.len() != cols as usize);
     let full = force_full || reshape;
-    // `Full` means the engine cannot point at individual rows (scroll,
-    // clear, erase-to-end): every row must be rebuilt. `Partial` marks the
-    // rows exactly; `Clean` touches none (the scalars above stay fresh).
     let dirty = match (full, pending) {
         (true, _) => Dirty::Full,
-        // Fresh selection span: trust it over the engine's FULL.
         (false, Some(_)) => Dirty::Clean,
         (false, None) => snapshot.dirty()?,
     };
     let every_row = full || matches!(dirty, Dirty::Full);
     let some_rows = matches!(dirty, Dirty::Partial);
-    if every_row {
-        for g in frame.row_gens.iter_mut() {
-            *g += 1;
-        }
-    }
 
+    let old_fg = frame.default_fg;
+    let old_bg = frame.default_bg;
     frame.cols = cols;
     frame.rows = rows;
     frame.cursor = FrameCursor {
@@ -274,35 +580,104 @@ pub(crate) fn snapshot_frame_into(
     frame.default_bg = colors.background.into();
     frame.cursor_color = cursor_color;
 
+    let rows_usize = rows as usize;
     if reshape {
-        // Reuse the row/string capacity that is still valid.
-        frame.cells.truncate(rows as usize);
-        frame
-            .cells
-            .resize_with(rows as usize, || vec![CellData::default(); cols as usize]);
-        frame.row_gens.resize(rows as usize, 0);
+        frame.cells.truncate(rows_usize);
+        frame.cells.resize_with(rows_usize, || {
+            RowCells::from_vec(vec![CellData::default(); cols as usize])
+        });
+        frame.row_gens.resize(rows_usize, 0);
+        frame.row_has_selection.resize(rows_usize, false);
+        frame.row_hashes.resize(rows_usize, 0);
+        frame.bg_hashes.resize(rows_usize, 0);
+        frame.row_wrapped.resize(rows_usize, false);
+        frame.row_wrap_cont.resize(rows_usize, false);
+        frame.row_has_hyperlink.resize(rows_usize, false);
+    } else {
+        if frame.row_has_selection.len() != rows_usize {
+            frame.row_has_selection.resize(rows_usize, false);
+        }
+        if frame.row_hashes.len() != rows_usize {
+            frame.row_hashes.resize(rows_usize, 0);
+        }
+        if frame.bg_hashes.len() != rows_usize {
+            frame.bg_hashes.resize(rows_usize, 0);
+        }
+        if frame.row_wrapped.len() != rows_usize {
+            frame.row_wrapped.resize(rows_usize, false);
+        }
+        if frame.row_wrap_cont.len() != rows_usize {
+            frame.row_wrap_cont.resize(rows_usize, false);
+        }
+        if frame.row_has_hyperlink.len() != rows_usize {
+            frame.row_has_hyperlink.resize(rows_usize, false);
+        }
+    }
+
+    // Clean-frame fast path: skip all 60+ row_iterator_next / set_dirty FFI
+    // calls when neither the engine nor a pending span dirtied any row.
+    if !every_row && !some_rows && pending.is_none() {
+        if frame.default_fg != old_fg || frame.default_bg != old_bg || frame.bg_hash == 0 {
+            fold_frame_bg_hash(frame);
+        }
+        snapshot.set_dirty(Dirty::Clean)?;
+        return Ok(());
     }
 
     let mut rebuilt = false;
     let mut rebuilt_blink = false;
     let mut y = 0usize;
+    let mut grapheme_scratch = String::new();
+    let mut raw_cache: [(u64, u16, u16); 128] = [(0, 0, 0); 128];
+    let mut row_stamp: u16 = 0;
     let mut rows_iter: RowIteration<'_, '_> = row_it.update(&snapshot)?;
     while let Some(row) = rows_iter.next() {
-        let Some(row_cells) = frame.cells.get_mut(y) else {
-            break; // defensive: never index past the cached grid
-        };
-        if row_cells.len() != cols as usize {
-            row_cells.resize_with(cols as usize, CellData::default);
+        if y >= frame.cells.len() {
+            break;
         }
         let row_dirty = every_row
             || (some_rows && row.dirty()?)
             || pending.is_some_and(|(a, b)| (y as u32) >= a && (y as u32) <= b);
-        // Always clear the per-row layer as we pass (the global flag
-        // does NOT clear it - the layers are independent), so a span
-        // rebuild also drops the selection's phantom FULL flags.
         row.set_dirty(false)?;
         if row_dirty {
-            rebuilt_blink |= rebuild_row(cell_it, row, row_cells, cols)?;
+            row_stamp = row_stamp.wrapping_add(1);
+            if row_stamp == 0 {
+                raw_cache.fill((0, 0, 0));
+                row_stamp = 1;
+            }
+            let row_cells = &mut frame.cells[y];
+            if row_cells.len() != cols as usize {
+                row_cells.resize_with(cols as usize, CellData::default);
+            }
+            let meta = rebuild_row(
+                cell_it,
+                row,
+                row_cells,
+                cols,
+                &colors.palette,
+                &mut raw_cache,
+                row_stamp,
+                &mut grapheme_scratch,
+            )?;
+            rebuilt_blink |= meta.blink;
+            if let Some(s) = frame.row_has_selection.get_mut(y) {
+                *s = meta.has_sel;
+            }
+            if let Some(h) = frame.row_hashes.get_mut(y) {
+                *h = meta.row_hash;
+            }
+            if let Some(h) = frame.bg_hashes.get_mut(y) {
+                *h = meta.bg_hash;
+            }
+            if let Some(w) = frame.row_wrapped.get_mut(y) {
+                *w = meta.wrapped;
+            }
+            if let Some(wc) = frame.row_wrap_cont.get_mut(y) {
+                *wc = meta.wrap_cont;
+            }
+            if let Some(hl) = frame.row_has_hyperlink.get_mut(y) {
+                *hl = meta.has_hyperlink;
+            }
             if let Some(g) = frame.row_gens.get_mut(y) {
                 *g += 1;
             }
@@ -310,27 +685,43 @@ pub(crate) fn snapshot_frame_into(
         }
         y += 1;
     }
-    // Defensive: rows the engine did not report are blank, not stale.
-    for (g, row) in frame
+    for (idx, (g, row)) in frame
         .row_gens
         .iter_mut()
         .zip(frame.cells.iter_mut())
+        .enumerate()
         .skip(y)
     {
         for cell in row.iter_mut() {
             reset_cell(cell);
         }
+        let (rh, bh) = hash_row(row);
+        if let Some(s) = frame.row_has_selection.get_mut(idx) {
+            *s = false;
+        }
+        if let Some(h) = frame.row_hashes.get_mut(idx) {
+            *h = rh;
+        }
+        if let Some(h) = frame.bg_hashes.get_mut(idx) {
+            *h = bh;
+        }
+        if let Some(w) = frame.row_wrapped.get_mut(idx) {
+            *w = false;
+        }
+        if let Some(wc) = frame.row_wrap_cont.get_mut(idx) {
+            *wc = false;
+        }
+        if let Some(hl) = frame.row_has_hyperlink.get_mut(idx) {
+            *hl = false;
+        }
         *g += 1;
     }
+    fold_frame_bg_hash(frame);
     if every_row {
-        // Every row was rebuilt (or blanked): the accumulated flag is exact.
         frame.has_blink = rebuilt_blink;
     } else if rebuilt_blink {
         frame.has_blink = true;
     } else if rebuilt && frame.has_blink {
-        // A row that blinked in the cached frame may have just been
-        // repainted without blink; skipped rows keep their flags, so only
-        // a scan can tell. It runs while a blink is actually on screen.
         frame.has_blink = frame.cells.iter().flatten().any(|c| c.blink);
     }
     snapshot.set_dirty(Dirty::Clean)?;
@@ -338,8 +729,7 @@ pub(crate) fn snapshot_frame_into(
 }
 
 /// Build a FRESH frame (one-shot callers, tests): full rebuild into a new
-/// `Frame`. The session path uses [`snapshot_frame_into`] on a cached
-/// frame so clean rows are skipped entirely.
+/// `Frame`.
 pub fn snapshot_frame(
     terminal: &mut Terminal<'static, 'static>,
     render_state: &mut RenderState<'static>,

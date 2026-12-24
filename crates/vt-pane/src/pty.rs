@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 
 use anyhow::{bail, Context, Result};
 
@@ -48,12 +49,19 @@ pub fn open_pty(cols: u16, rows: u16, argv: &[&str], extra_env: &[String]) -> Re
         .iter()
         .map(|a| CString::new(*a).context("argv contains NUL"))
         .collect::<Result<_>>()?;
-    let mut env: Vec<CString> = vec![
-        CString::new("TERM=xterm-256color")?,
-        CString::new("TERM_PROGRAM=terminator-rust")?,
-        CString::new(format!("LANG={LOCALE}"))?,
-        CString::new(format!("LC_ALL={LOCALE}"))?,
-    ];
+    let mut env: Vec<CString> = Vec::with_capacity(extra_env.len() + 6);
+    if !overridden(extra_env, "TERM") {
+        env.push(CString::new("TERM=xterm-256color")?);
+    }
+    if !overridden(extra_env, "TERM_PROGRAM") {
+        env.push(CString::new("TERM_PROGRAM=terminator-rust")?);
+    }
+    if !overridden(extra_env, "LANG") {
+        env.push(CString::new(format!("LANG={LOCALE}"))?);
+    }
+    if !overridden(extra_env, "LC_ALL") {
+        env.push(CString::new(format!("LC_ALL={LOCALE}"))?);
+    }
     if !overridden(extra_env, "COLORTERM") {
         env.push(CString::new("COLORTERM=truecolor")?);
     }
@@ -62,24 +70,26 @@ pub fn open_pty(cols: u16, rows: u16, argv: &[&str], extra_env: &[String]) -> Re
             env.push(CString::new(kv.as_str())?);
         }
     }
-    // Inherit the rest of the parent environment (PATH etc.).
+    // Inherit the rest of the parent environment (PATH etc.), preserving raw
+    // Unix bytes so non-UTF-8 paths/values are never mangled with U+FFFD.
     for (k, v) in std::env::vars_os() {
-        let key = k.to_string_lossy();
-        if key == "TERM"
-            || key == "TERM_PROGRAM"
-            || key == "LANG"
-            || key == "LC_ALL"
-            || key == "COLORTERM"
-            || key == "NO_COLOR"
-        {
+        let kb = k.as_bytes();
+        if matches!(
+            kb,
+            b"TERM" | b"TERM_PROGRAM" | b"LANG" | b"LC_ALL" | b"COLORTERM" | b"NO_COLOR"
+        ) {
             continue;
         }
         // A nested terminator instance may inherit an older pane identity.
         // Keep exactly the explicit value for every overridden key.
-        if overridden(extra_env, &key) {
+        if overridden_bytes(extra_env, kb) {
             continue;
         }
-        let joined = format!("{}={}", key, v.to_string_lossy());
+        let vb = v.as_bytes();
+        let mut joined = Vec::with_capacity(kb.len() + 1 + vb.len());
+        joined.extend_from_slice(kb);
+        joined.push(b'=');
+        joined.extend_from_slice(vb);
         if let Ok(c) = CString::new(joined) {
             env.push(c);
         }
@@ -124,14 +134,36 @@ pub fn open_pty(cols: u16, rows: u16, argv: &[&str], extra_env: &[String]) -> Re
             // Child: new session, slave becomes ctty + stdio, then exec.
             unsafe {
                 libc::setsid();
-                libc::ioctl(slave, TIOCSCTTY_IOCTL, 0);
-                libc::dup2(slave, 0);
-                libc::dup2(slave, 1);
-                libc::dup2(slave, 2);
-                if slave > 2 {
-                    libc::close(slave);
+                // If stdio fds were closed in the parent, master or slave may
+                // have landed in 0..=2. Move slave to >= 3 first so dup2(s, i)
+                // always clears FD_CLOEXEC and never clobbers slave, and only
+                // close master explicitly when it is outside 0..=2 (otherwise
+                // dup2 overwrites and closes it).
+                let mut s = slave;
+                if s <= 2 {
+                    let moved = libc::fcntl(s, libc::F_DUPFD, 3);
+                    if moved >= 3 {
+                        s = moved;
+                    } else {
+                        // F_DUPFD failed and dup2(s, s) is a POSIX no-op that
+                        // preserves FD_CLOEXEC; clear it explicitly so stdio
+                        // survives execve.
+                        let fd_flags = libc::fcntl(s, libc::F_GETFD);
+                        if fd_flags >= 0 {
+                            libc::fcntl(s, libc::F_SETFD, fd_flags & !libc::FD_CLOEXEC);
+                        }
+                    }
                 }
-                libc::close(master);
+                libc::ioctl(s, TIOCSCTTY_IOCTL, 0);
+                if master > 2 {
+                    libc::close(master);
+                }
+                libc::dup2(s, 0);
+                libc::dup2(s, 1);
+                libc::dup2(s, 2);
+                if s > 2 {
+                    libc::close(s);
+                }
                 // SIG_IGN survives fork+execve: a background/desktop
                 // launch leaves INT/QUIT/TERM/HUP ignored, which would make
                 // ^C/^\ and kill useless inside the pane. Reset to default.
@@ -159,9 +191,15 @@ pub fn open_pty(cols: u16, rows: u16, argv: &[&str], extra_env: &[String]) -> Re
 }
 
 fn overridden(extra_env: &[String], key: &str) -> bool {
-    extra_env
-        .iter()
-        .any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == key))
+    overridden_bytes(extra_env, key.as_bytes())
+}
+
+fn overridden_bytes(extra_env: &[String], key: &[u8]) -> bool {
+    extra_env.iter().any(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(name, _)| name.as_bytes() == key)
+    })
 }
 
 /// Duplicate an fd (`F_DUPFD_CLOEXEC`, portable across the supported
@@ -225,8 +263,14 @@ pub fn pty_resize(fd: RawFd, cols: u16, rows: u16) -> Result<()> {
 pub fn pty_wait(pid: i32, non_blocking: bool) -> Result<Option<i32>> {
     let mut status: libc::c_int = 0;
     let flags = if non_blocking { libc::WNOHANG } else { 0 };
-    // SAFETY: plain C call.
-    let rc = unsafe { libc::waitpid(pid, &mut status, flags) };
+    let rc = loop {
+        // SAFETY: plain C call.
+        let rc = unsafe { libc::waitpid(pid, &mut status, flags) };
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
     if rc < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ECHILD) {
@@ -244,6 +288,20 @@ pub fn pty_wait(pid: i32, non_blocking: bool) -> Result<Option<i32>> {
     } else {
         Ok(Some(0))
     }
+}
+
+/// True if `pid` still exists according to `kill(pid, 0)`. Used by the
+/// watchdog for adopted (non-child) processes where `waitpid` always returns
+/// `ECHILD`.
+pub fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes existence/permission.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Resolve the slave device path of a pty master fd.
@@ -275,8 +333,8 @@ fn pty_slave_name(master: RawFd) -> io::Result<String> {
         let mut buf = [0u8; 128];
         let mut last_err = None;
         for req in [TIOCPTYGNAME, TIOCPTYGNAME_LEGACY] {
-            // SAFETY: plain ioctl writing into a valid buffer.
-            if unsafe { libc::ioctl(master, req, buf.as_mut_ptr(), buf.len()) } == 0 {
+            // SAFETY: TIOCPTYGNAME encodes the 128-byte size in the ioctl code.
+            if unsafe { libc::ioctl(master, req, buf.as_mut_ptr()) } == 0 {
                 let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
                 return String::from_utf8(buf[..end].to_vec()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "pty slave name not UTF-8")
@@ -321,8 +379,9 @@ fn open_pty_pair(winsize: &libc::winsize) -> Result<(RawFd, RawFd)> {
             return Err(io::Error::last_os_error()).context("posix_openpt");
         }
         let fail = |m: RawFd| {
+            let err = io::Error::last_os_error();
             libc::close(m);
-            io::Error::last_os_error()
+            err
         };
         if libc::grantpt(master) != 0 {
             return Err(fail(master)).context("grantpt");
@@ -339,7 +398,14 @@ fn open_pty_pair(winsize: &libc::winsize) -> Result<(RawFd, RawFd)> {
         };
         let slave_path = match CString::new(slave_name) {
             Ok(p) => p,
-            Err(_) => return Err(fail(master)).context("pty slave path contains NUL"),
+            Err(_) => {
+                libc::close(master);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pty slave path contains NUL",
+                ))
+                .context("pty slave path contains NUL");
+            }
         };
         let slave = libc::open(
             slave_path.as_ptr(),
@@ -349,8 +415,10 @@ fn open_pty_pair(winsize: &libc::winsize) -> Result<(RawFd, RawFd)> {
             return Err(fail(master)).context("open pty slave");
         }
         if libc::ioctl(slave, libc::TIOCSWINSZ, winsize) != 0 {
+            let err = io::Error::last_os_error();
             libc::close(slave);
-            return Err(fail(master)).context("TIOCSWINSZ");
+            libc::close(master);
+            return Err(err).context("TIOCSWINSZ");
         }
         Ok((master, slave))
     }
@@ -364,13 +432,14 @@ fn resolve_on_path(prog: &CString, env: &[CString]) -> Option<CString> {
     let path_val = &path_val[b"PATH=".len()..];
     let prog_bytes = prog.to_bytes();
     for dir in path_val.split(|b| *b == b':') {
-        let dir_s = String::from_utf8_lossy(dir);
-        let prog_s = String::from_utf8_lossy(prog_bytes);
-        let joined = if dir.is_empty() {
-            format!("./{prog_s}")
+        let mut joined = Vec::with_capacity(dir.len().max(1) + 1 + prog_bytes.len());
+        if dir.is_empty() {
+            joined.extend_from_slice(b"./");
         } else {
-            format!("{dir_s}/{prog_s}")
-        };
+            joined.extend_from_slice(dir);
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(prog_bytes);
         if let Ok(candidate) = CString::new(joined) {
             // SAFETY: plain C call with a valid pointer.
             // SAFETY: zeroed stat buffer is valid for C to fill.
@@ -379,7 +448,9 @@ fn resolve_on_path(prog: &CString, env: &[CString]) -> Option<CString> {
             if rc != 0 {
                 continue;
             }
-            if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_mode & 0o111 != 0 {
+            if st.st_mode & libc::S_IFMT == libc::S_IFREG
+                && unsafe { libc::access(candidate.as_ptr(), libc::X_OK) } == 0
+            {
                 return Some(candidate);
             }
         }

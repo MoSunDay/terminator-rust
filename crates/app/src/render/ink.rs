@@ -1,11 +1,9 @@
 //! Paint styled terminal text without changing its fixed cell advance.
 //!
-//! Single-cell terminal glyphs are cached as color-independent `Arc<Galley>`
-//! instances (laid out with [`Color32::PLACEHOLDER`], which epaint's
-//! tessellator substitutes with each [`egui::Shape::galley`]'s `fallback_color`
-//! at bake time). Caching eliminates per-cell `String`/`LayoutJob` allocations,
-//! `Context::fonts_mut` write locks, and repeated HarfBuzz shaping on dense TUI
-//! redraws while preserving bit-for-bit identical vertices.
+//! Single-cell terminal glyphs are cached both as color-independent
+//! `Arc<Galley>` (for uncached/reference `Shape` paths) and as pre-tessellated
+//! local [`BakedGlyph`] vertex/index templates (for the direct mesh emitter in
+//! `row_cache::direct`, bypassing per-cell `Shape::Text` + `Tessellator::new`).
 //!
 //! Plain data + free functions (no OOP methods).
 
@@ -14,7 +12,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use egui::{Color32, Context, FontId, Galley, Id, Pos2};
+use egui::epaint::Vertex;
+use egui::{Color32, Context, FontId, Galley, Id, Pos2, TextureId};
 
 const ASCII_START: u8 = b'!';
 const ASCII_END: u8 = b'~';
@@ -23,24 +22,57 @@ const MAX_OTHER_ENTRIES: usize = 4096;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Invalidation identity for the thread-local glyph galley cache.
-///
-/// Keyed by a monotonic per-`Context` id (so independent test/app contexts
-/// never share atlas UVs), `pixels_per_point` (layout rounds to physical
-/// pixels), and the current font atlas dimensions (catches atlas rebuilds).
+/// Unique non-placeholder sentinel passed as `fallback_color` when pre-baking
+/// template glyphs so monochrome vertices are unambiguously recolored at emit
+/// time while preserving any multi-color glyph vertices.
+pub(crate) const TEMPLATE_COLOR: Color32 = Color32::from_rgba_premultiplied(1, 254, 3, 254);
+
+/// Invalidation identity for the thread-local glyph & baked-quad cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEpoch {
     ctx_id: u64,
     ppp_bits: u32,
     atlas_size: [usize; 2],
+    round_text: bool,
 }
 
-type AsciiTable = [Option<Option<Arc<Galley>>>; ASCII_LEN];
+/// Pre-tessellated glyph geometry: inline 4-vertex quad for 99.99% of terminal
+/// cells (zero heap allocations), spilling to `Arc` slices only for rare
+/// multi-quad grapheme clusters.
+#[derive(Clone)]
+pub enum BakedGeom {
+    Quad {
+        verts: [Vertex; 4],
+        indices: [u8; 6],
+    },
+    Multi {
+        vertices: Arc<[Vertex]>,
+        indices: Arc<[u32]>,
+    },
+}
+
+/// Pre-tessellated local glyph template (baked at `Pos2::ZERO` with
+/// `TEMPLATE_COLOR`, ready to stamp directly into a row `Mesh` by adding
+/// `(ox, oy)` and substituting `TEMPLATE_COLOR -> fg`).
+#[derive(Clone)]
+pub struct BakedGlyph {
+    pub size_y: f32,
+    pub texture_id: TextureId,
+    pub geom: BakedGeom,
+}
+
+#[derive(Clone)]
+struct CachedEntry {
+    galley: Option<Arc<Galley>>,
+    baked: Option<BakedGlyph>,
+}
+
+type AsciiTable = [Option<CachedEntry>; ASCII_LEN];
 
 struct GlyphCache {
     epoch: Option<CacheEpoch>,
     ascii: Vec<(u64, Box<AsciiTable>)>,
-    other: HashMap<u64, HashMap<String, Option<Arc<Galley>>>>,
+    other: HashMap<u64, HashMap<String, CachedEntry>>,
     other_len: usize,
 }
 
@@ -53,10 +85,12 @@ thread_local! {
     });
 }
 
-fn style_key(font_size: f32, italic: bool) -> u64 {
+#[inline]
+pub(crate) fn style_key(font_size: f32, italic: bool) -> u64 {
     ((font_size.to_bits() as u64) << 1) | u64::from(italic)
 }
 
+#[inline]
 fn ascii_index(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.len() == 1 && (ASCII_START..=ASCII_END).contains(&bytes[0]) {
@@ -75,34 +109,18 @@ fn ensure_epoch(cache: &mut GlyphCache, epoch: CacheEpoch) {
     }
 }
 
-fn lookup_cached(
-    cache: &mut GlyphCache,
-    epoch: CacheEpoch,
-    key: u64,
-    text: &str,
-) -> Option<Option<Arc<Galley>>> {
-    ensure_epoch(cache, epoch);
+fn lookup_entry<'a>(cache: &'a GlyphCache, key: u64, text: &str) -> Option<&'a CachedEntry> {
     if let Some(idx) = ascii_index(text) {
         return cache
             .ascii
             .iter()
             .find(|(k, _)| *k == key)
-            .and_then(|(_, table)| table[idx].clone());
+            .and_then(|(_, table)| table[idx].as_ref());
     }
-    cache
-        .other
-        .get(&key)
-        .and_then(|bucket| bucket.get(text))
-        .cloned()
+    cache.other.get(&key).and_then(|bucket| bucket.get(text))
 }
 
-fn store_cached(
-    cache: &mut GlyphCache,
-    epoch: CacheEpoch,
-    key: u64,
-    text: &str,
-    val: Option<Arc<Galley>>,
-) {
+fn store_entry(cache: &mut GlyphCache, epoch: CacheEpoch, key: u64, text: &str, val: CachedEntry) {
     ensure_epoch(cache, epoch);
     if let Some(idx) = ascii_index(text) {
         if let Some((_, table)) = cache.ascii.iter_mut().find(|(k, _)| *k == key) {
@@ -124,12 +142,7 @@ fn store_cached(
     }
 }
 
-fn layout_placeholder(
-    ctx: &Context,
-    text: &str,
-    font_size: f32,
-    italic: bool,
-) -> Option<Arc<Galley>> {
+fn layout_job_for(text: &str, font_size: f32, italic: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::simple_singleline(
         text.to_owned(),
         FontId::monospace(font_size),
@@ -138,7 +151,10 @@ fn layout_placeholder(
     for section in &mut job.sections {
         section.format.italics = italic;
     }
-    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    job
+}
+
+fn non_empty_galley(galley: Arc<Galley>) -> Option<Arc<Galley>> {
     if galley.is_empty() || galley.rows.iter().all(|r| r.visuals.mesh.is_empty()) {
         None
     } else {
@@ -146,25 +162,145 @@ fn layout_placeholder(
     }
 }
 
-/// Snapshot the cache invalidation epoch once per row/paint pass.
-pub fn epoch(ctx: &Context) -> CacheEpoch {
+/// Extract normalized local glyph vertices directly from `galley.rows` without
+/// instantiating `epaint::Tessellator` (matches `epaint::Tessellator::tessellate_text`
+/// vertex-for-vertex for unrotated `Pos2::ZERO` galleys with `fallback_color = TEMPLATE_COLOR`).
+fn bake_galley_template(galley: &Arc<Galley>, atlas_size: [usize; 2]) -> Option<BakedGlyph> {
+    if galley.is_empty() {
+        return None;
+    }
+    let uv_x = 1.0 / atlas_size[0].max(1) as f32;
+    let uv_y = 1.0 / atlas_size[1].max(1) as f32;
+
+    // Fast path: single non-empty row containing a single 4-vertex/6-index quad
+    // (99.99% of terminal glyphs) — zero heap allocations.
+    if galley.rows.len() == 1 {
+        let row = &galley.rows[0];
+        let src = &row.visuals.mesh;
+        if src.is_empty() {
+            return None;
+        }
+        if src.vertices.len() == 4 && src.indices.len() == 6 {
+            let row_off = row.pos.to_vec2();
+            let mut verts = [Vertex::default(); 4];
+            for (dst, v) in verts.iter_mut().zip(src.vertices.iter()) {
+                *dst = Vertex {
+                    pos: v.pos + row_off,
+                    uv: Pos2::new(v.uv.x * uv_x, v.uv.y * uv_y),
+                    color: if v.color == Color32::PLACEHOLDER {
+                        TEMPLATE_COLOR
+                    } else {
+                        v.color
+                    },
+                };
+            }
+            let mut indices = [0u8; 6];
+            for (dst, &idx) in indices.iter_mut().zip(src.indices.iter()) {
+                *dst = idx as u8;
+            }
+            return Some(BakedGlyph {
+                size_y: galley.size().y,
+                texture_id: src.texture_id,
+                geom: BakedGeom::Quad { verts, indices },
+            });
+        }
+    }
+
+    let mut vertices = Vec::with_capacity(galley.num_vertices);
+    let mut indices = Vec::with_capacity(galley.num_indices);
+    let mut texture_id = TextureId::default();
+    for row in &galley.rows {
+        let src = &row.visuals.mesh;
+        if src.is_empty() {
+            continue;
+        }
+        texture_id = src.texture_id;
+        let base = vertices.len() as u32;
+        let row_off = row.pos.to_vec2();
+        indices.extend(src.indices.iter().map(|&idx| base + idx));
+        vertices.extend(src.vertices.iter().map(|v| Vertex {
+            pos: v.pos + row_off,
+            uv: Pos2::new(v.uv.x * uv_x, v.uv.y * uv_y),
+            color: if v.color == Color32::PLACEHOLDER {
+                TEMPLATE_COLOR
+            } else {
+                v.color
+            },
+        }));
+    }
+    if vertices.is_empty() {
+        return None;
+    }
+    Some(BakedGlyph {
+        size_y: galley.size().y,
+        texture_id,
+        geom: BakedGeom::Multi {
+            vertices: vertices.into_boxed_slice().into(),
+            indices: indices.into_boxed_slice().into(),
+        },
+    })
+}
+
+fn build_entry(
+    ctx: &Context,
+    text: &str,
+    font_size: f32,
+    italic: bool,
+) -> (CachedEntry, [usize; 2]) {
+    let (galley, atlas_after) = ctx.fonts_mut(|f| {
+        let g = non_empty_galley(f.layout_job(layout_job_for(text, font_size, italic)));
+        (g, f.font_image_size())
+    });
+    let baked = galley
+        .as_ref()
+        .and_then(|g| bake_galley_template(g, atlas_after));
+    (CachedEntry { galley, baked }, atlas_after)
+}
+
+/// Snapshot the unique per-Context cache ID once per `row_cache::Cache`.
+pub(crate) fn ctx_id(ctx: &Context) -> u64 {
     let id = Id::new("ink_glyph_cache_ctx_id");
-    let ctx_id = ctx.data(|d| d.get_temp::<u64>(id)).unwrap_or_else(|| {
+    ctx.data(|d| d.get_temp::<u64>(id)).unwrap_or_else(|| {
         let fresh = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
         ctx.data_mut(|d| d.insert_temp(id, fresh));
         fresh
-    });
+    })
+}
+
+/// Build a [`CacheEpoch`] from pre-fetched paint parameters without locking `ctx`.
+#[inline]
+pub(crate) fn epoch_from_parts(
+    ctx_id: u64,
+    ppp: f32,
+    atlas_size: [usize; 2],
+    round_text: bool,
+) -> CacheEpoch {
     CacheEpoch {
         ctx_id,
-        ppp_bits: ctx.pixels_per_point().to_bits(),
-        atlas_size: ctx.fonts(|f| f.font_image_size()),
+        ppp_bits: ppp.to_bits(),
+        atlas_size,
+        round_text,
     }
 }
 
+/// Snapshot the cache invalidation epoch once per row/paint pass.
+pub fn epoch(ctx: &Context) -> CacheEpoch {
+    epoch_from_parts(
+        ctx_id(ctx),
+        ctx.pixels_per_point(),
+        ctx.fonts(|f| f.font_image_size()),
+        ctx.tessellation_options(|o| o.round_text_to_pixels),
+    )
+}
+
+/// Update `epoch.atlas_size` without re-locking `ctx.data` or `tessellation_options`.
+#[inline]
+pub(crate) fn with_atlas(mut ep: CacheEpoch, atlas_size: [usize; 2]) -> CacheEpoch {
+    ep.atlas_size = atlas_size;
+    ep
+}
+
 /// Look up or lay out one cell's color-independent glyph galley.
-///
-/// Empty cells and plain ASCII spaces (`" "`) produce no glyph vertices and
-/// return `None` immediately without touching the font lock or cache.
 pub fn galley(
     ctx: &Context,
     epoch: CacheEpoch,
@@ -176,12 +312,130 @@ pub fn galley(
         return None;
     }
     let key = style_key(font_size, italic);
-    if let Some(hit) = GLYPH_CACHE.with(|c| lookup_cached(&mut c.borrow_mut(), epoch, key, text)) {
-        return hit;
+    let hit = GLYPH_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        ensure_epoch(&mut guard, epoch);
+        lookup_entry(&guard, key, text).map(|e| e.galley.clone())
+    });
+    if let Some(g) = hit {
+        return g;
     }
-    let built = layout_placeholder(ctx, text, font_size, italic);
-    GLYPH_CACHE.with(|c| store_cached(&mut c.borrow_mut(), epoch, key, text, built.clone()));
-    built
+    let (entry, atlas_after) = build_entry(ctx, text, font_size, italic);
+    let out = entry.galley.clone();
+    let store_ep = with_atlas(epoch, atlas_after);
+    GLYPH_CACHE.with(|c| store_entry(&mut c.borrow_mut(), store_ep, key, text, entry));
+    out
+}
+
+/// Ensure every `(text, font_size, italic)` in `misses` is populated in the
+/// thread-local baked-glyph cache under a single `ctx.fonts_mut` lock,
+/// deduplicating repeated glyphs and returning the post-layout `CacheEpoch`.
+pub(crate) fn warm_baked(
+    ctx: &Context,
+    mut ep: CacheEpoch,
+    misses: &[(&str, f32, bool)],
+) -> CacheEpoch {
+    if misses.is_empty() {
+        return ep;
+    }
+    // Deduplicate misses and filter out entries already present for `ep`.
+    let mut todo: Vec<(u64, &str, f32, bool)> = Vec::with_capacity(misses.len());
+    GLYPH_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        ensure_epoch(&mut g, ep);
+        for &(text, font_size, italic) in misses {
+            let key = style_key(font_size, italic);
+            if lookup_entry(&g, key, text).is_some() {
+                continue;
+            }
+            if !todo.iter().any(|&(k, t, _, _)| k == key && t == text) {
+                todo.push((key, text, font_size, italic));
+            }
+        }
+    });
+    if todo.is_empty() {
+        return ep;
+    }
+    // Lay out all distinct missing glyphs under a single fonts lock, then read
+    // the FINAL atlas size after every glyph has been rasterized.
+    let (laid_out, atlas_after) = ctx.fonts_mut(|fonts| {
+        let mut out = Vec::with_capacity(todo.len());
+        for &(key, text, font_size, italic) in &todo {
+            let galley =
+                non_empty_galley(fonts.layout_job(layout_job_for(text, font_size, italic)));
+            out.push((key, text, galley));
+        }
+        (out, fonts.font_image_size())
+    });
+    ep = with_atlas(ep, atlas_after);
+    // Bake all templates directly against `atlas_after` and commit in one TLS borrow.
+    GLYPH_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        ensure_epoch(&mut guard, ep);
+        for (key, text, galley) in laid_out {
+            let baked = galley
+                .as_ref()
+                .and_then(|g| bake_galley_template(g, atlas_after));
+            store_entry(&mut guard, ep, key, text, CachedEntry { galley, baked });
+        }
+    });
+    ep
+}
+
+/// Read-only handle into the thread-local baked glyph cache for one row pass.
+pub(crate) struct BakedTable<'a>(&'a GlyphCache);
+
+/// Direct O(1) slice view into one `(font_size, italic)` ASCII glyph table,
+/// hoisted once per row to avoid scanning `cache.ascii` per cell.
+#[derive(Clone, Copy)]
+pub(crate) struct AsciiFast<'a>(&'a AsciiTable);
+
+impl<'a> AsciiFast<'a> {
+    #[inline]
+    pub(crate) fn get(&self, byte: u8) -> Option<Option<&'a BakedGlyph>> {
+        if (ASCII_START..=ASCII_END).contains(&byte) {
+            self.0[(byte - ASCII_START) as usize]
+                .as_ref()
+                .map(|e| e.baked.as_ref())
+        } else {
+            None
+        }
+    }
+}
+
+/// Look up the hoisted ASCII fast table for `key`, if already populated.
+#[inline]
+pub(crate) fn ascii_table<'a>(table: &'a BakedTable<'a>, key: u64) -> Option<AsciiFast<'a>> {
+    table
+        .0
+        .ascii
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, t)| AsciiFast(t))
+}
+
+/// Look up a cached baked glyph inside [`with_baked_table`]: `None` = cache
+/// miss (needs [`warm_baked`]), `Some(None)` = cached empty glyph, `Some(Some(g))` = hit.
+#[inline]
+pub(crate) fn lookup_baked<'a>(
+    table: &'a BakedTable<'a>,
+    key: u64,
+    text: &str,
+) -> Option<Option<&'a BakedGlyph>> {
+    lookup_entry(table.0, key, text).map(|e| e.baked.as_ref())
+}
+
+/// Run `f` with a single thread-local borrow of the baked glyph table for `ep`.
+pub(crate) fn with_baked_table<R>(ep: CacheEpoch, f: impl FnOnce(&BakedTable<'_>) -> R) -> R {
+    GLYPH_CACHE.with(|c| {
+        {
+            let mut guard = c.borrow_mut();
+            ensure_epoch(&mut guard, ep);
+        }
+        let guard = c.borrow();
+        let table = BakedTable(&guard);
+        f(&table)
+    })
 }
 
 /// Turn a cached color-independent galley into a positioned [`egui::Shape`],

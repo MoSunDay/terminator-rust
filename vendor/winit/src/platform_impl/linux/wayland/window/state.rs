@@ -8,6 +8,7 @@ use ahash::HashSet;
 use tracing::{info, warn};
 
 use sctk::reexports::client::backend::ObjectId;
+use sctk::reexports::client::protocol::wl_callback::WlCallback;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_shm::WlShm;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -146,12 +147,21 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// In-flight `wl_surface.frame` callback proxy, tracked so repeated calls
+    /// to `request_frame_callback` while occluded do not accumulate duplicate
+    /// live `wl_callback` objects on the Wayland connection.
+    pending_frame_callback: Option<WlCallback>,
+
     /// When the currently in-flight `wl_surface.frame` callback was requested.
     frame_callback_requested_at: Option<Instant>,
 
     /// True once an unanswered `wl_surface.frame` callback timed out while a
     /// redraw was pending and `WindowEvent::Occluded(true)` has been emitted.
     frame_callback_occluded: bool,
+
+    /// Last time an occluded `RedrawRequested` was delivered so `ControlFlow::Poll`
+    /// while occluded paces at a gentle interval instead of busy-spinning.
+    last_occluded_redraw: Option<Instant>,
 
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
@@ -208,8 +218,10 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            pending_frame_callback: None,
             frame_callback_requested_at: None,
             frame_callback_occluded: false,
+            last_occluded_redraw: None,
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -257,18 +269,24 @@ impl WindowState {
     /// Returns `true` if the window had been marked occluded waiting for it.
     pub fn frame_callback_received(&mut self) -> bool {
         self.frame_callback_state = FrameCallbackState::Received;
+        self.pending_frame_callback = None;
         self.frame_callback_requested_at = None;
+        self.last_occluded_redraw = None;
         std::mem::replace(&mut self.frame_callback_occluded, false)
     }
 
     /// Reset the frame callbacks state.
     pub fn frame_callback_reset(&mut self) {
         self.frame_callback_state = FrameCallbackState::None;
+        self.pending_frame_callback = None;
         self.frame_callback_requested_at = None;
         self.frame_callback_occluded = false;
+        self.last_occluded_redraw = None;
     }
 
-    /// Request a frame callback if we don't have one for this window in flight.
+    /// Request a frame callback if we don't have a live one for this window in flight.
+    /// Avoids creating duplicate `wl_callback` objects while occluded when an
+    /// existing callback is still alive on the surface.
     pub fn request_frame_callback(&mut self) {
         let surface = self.window.wl_surface();
         match self.frame_callback_state {
@@ -276,9 +294,19 @@ impl WindowState {
                 self.frame_callback_state = FrameCallbackState::Requested;
                 self.frame_callback_requested_at = Some(Instant::now());
                 self.frame_callback_occluded = false;
-                surface.frame(&self.queue_handle, surface.clone());
+                self.last_occluded_redraw = None;
+                self.pending_frame_callback =
+                    Some(surface.frame(&self.queue_handle, surface.clone()));
             },
-            FrameCallbackState::Requested => (),
+            FrameCallbackState::Requested => {
+                let already_alive =
+                    self.pending_frame_callback.as_ref().is_some_and(Proxy::is_alive);
+                if self.frame_callback_occluded && !already_alive {
+                    self.frame_callback_requested_at = Some(Instant::now());
+                    self.pending_frame_callback =
+                        Some(surface.frame(&self.queue_handle, surface.clone()));
+                }
+            },
         }
     }
 
@@ -289,21 +317,29 @@ impl WindowState {
     }
 
     /// Deadline at which an unanswered `wl_surface.frame` callback transitions
-    /// this window into occluded state (`None` unless waiting non-occluded).
+    /// this window into occluded state, or paces the next occluded poll wakeup.
     pub fn frame_callback_occlude_deadline(&self) -> Option<Instant> {
-        if self.frame_callback_state == FrameCallbackState::Requested
-            && !self.frame_callback_occluded
-        {
+        if self.frame_callback_state != FrameCallbackState::Requested {
+            return None;
+        }
+        if !self.frame_callback_occluded {
             self.frame_callback_requested_at.map(|t| t + FRAME_CALLBACK_OCCLUDED_TIMEOUT)
         } else {
-            None
+            self.last_occluded_redraw.map(|t| t + FRAME_CALLBACK_OCCLUDED_TIMEOUT)
         }
+    }
+
+    /// Record that an occluded redraw pass was just delivered.
+    pub fn note_occluded_redraw(&mut self, now: Instant) {
+        self.last_occluded_redraw = Some(now);
     }
 
     /// Transition into occluded state once `frame_callback_occlude_deadline`
     /// has passed. Returns `true` on the false -> true edge.
     pub fn mark_frame_callback_occluded(&mut self, now: Instant) -> bool {
-        if self.frame_callback_occlude_deadline().is_some_and(|deadline| now >= deadline) {
+        if !self.frame_callback_occluded
+            && self.frame_callback_occlude_deadline().is_some_and(|deadline| now >= deadline)
+        {
             self.frame_callback_occluded = true;
             true
         } else {

@@ -18,11 +18,13 @@ pub fn strip_global_socket(args: &[String]) -> Result<(Option<String>, &[String]
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--socket" {
-            socket = Some(
-                args.get(i + 1)
-                    .ok_or_else(|| "flag --socket requires a value".to_string())?
-                    .clone(),
-            );
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| "flag --socket requires a value".to_string())?;
+            if v.is_empty() {
+                return Err("flag --socket requires a value".to_string());
+            }
+            socket = Some(v.clone());
             i += 2;
         } else if let Some(v) = a.strip_prefix("--socket=") {
             if v.is_empty() {
@@ -114,6 +116,8 @@ mod tests {
         let err = parse(&s(&["--socket"])).unwrap_err();
         assert!(err.contains("requires a value"), "{err}");
         let err = parse(&s(&["--socket="])).unwrap_err();
+        assert!(err.contains("requires a value"), "{err}");
+        let err = parse(&s(&["--socket", "", "list"])).unwrap_err();
         assert!(err.contains("requires a value"), "{err}");
         // a bare subcommand-looking token is consumed as the value
         let err = parse(&s(&["--socket", "list"])).unwrap_err();

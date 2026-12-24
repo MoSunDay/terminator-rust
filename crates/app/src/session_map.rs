@@ -5,6 +5,7 @@
 //! objects. No egui types here.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -59,6 +60,9 @@ pub struct SessionMap {
     /// When the pane's current session was spawned (a healthy run resets
     /// the backoff ladder).
     pub spawned_at: HashMap<PaneId, Instant>,
+    /// Bound IPC control socket path passed to newly spawned panes via
+    /// `SessionOpts::env` (avoids multithreaded `std::env::set_var` UB).
+    pub ipc_sock: Option<PathBuf>,
     /// Bumped whenever a session ENTERS or LEAVES `map` (the three
     /// production mutation points are `note_spawned`, `terminate` and
     /// `detach`; tests that insert straight into `map` bypass it, which
@@ -89,6 +93,7 @@ pub fn session_map() -> SessionMap {
         reconnect_at: HashMap::new(),
         reconnect_n: HashMap::new(),
         spawned_at: HashMap::new(),
+        ipc_sock: None,
         session_gen: 0,
         theme_sync: None,
     }
@@ -120,6 +125,15 @@ pub fn terminate(sess: &mut SessionMap, id: PaneId) {
     bump_session_gen(sess);
 }
 
+/// Permanently drop a closed pane's session AND all per-pane bookkeeping
+/// (`spawned_at`, `reconnect_n`) so long-lived sessions never accumulate
+/// dead entries across thousands of opened/closed panes.
+pub fn forget_pane(sess: &mut SessionMap, id: PaneId) {
+    terminate(sess, id);
+    sess.spawned_at.remove(&id);
+    sess.reconnect_n.remove(&id);
+}
+
 /// How long `detach` waits for the reader thread to close the master fd.
 pub const DETACH_WAIT: Duration = Duration::from_millis(400);
 
@@ -131,10 +145,7 @@ pub const DETACH_WAIT: Duration = Duration::from_millis(400);
 pub fn detach(sess: &mut SessionMap, id: PaneId) {
     if let Some(s) = sess.map.remove(&id) {
         vtask::stop_reader(&s);
-        let deadline = Instant::now() + DETACH_WAIT;
-        while !vtask::reader_done(&s) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        let _ = vtask::wait_reader_done(&s, DETACH_WAIT);
         drop(s);
     }
     sess.retry_at.remove(&id);
@@ -187,9 +198,13 @@ fn opts(
     dark: bool,
     pane: PaneId,
     wake: &Option<Wake>,
+    ipc_sock: Option<&Path>,
 ) -> SessionOpts {
     let mut env = plan.env.clone();
     env.push(format!("{}={pane}", ipc_proto::ENV_PANE_ID));
+    if let Some(sock) = ipc_sock {
+        env.push(format!("{}={}", ipc_proto::ENV_SOCKET, sock.display()));
+    }
     if let Ok(path) = std::env::current_exe() {
         let ctl = path.with_file_name("terminator-ctl");
         if ctl.is_file() {
@@ -211,6 +226,7 @@ fn opts(
 ///
 /// Local panes run the login shell. Remote panes use terminator-session;
 /// degraded panes (host without it) get a plain `ssh -tt` shell.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_meta(
     meta: &PaneMeta,
     theme_name: &str,
@@ -218,17 +234,21 @@ pub fn spawn_meta(
     rows: u16,
     pane: PaneId,
     wake: &Option<Wake>,
+    ipc_sock: Option<&Path>,
 ) -> Result<Session> {
     let dark = colors::is_dark(theme_name);
     match &meta.kind {
-        PaneKind::Local => vtask::spawn_session(&opts(&local_plan(), cols, rows, dark, pane, wake)),
+        PaneKind::Local => {
+            vtask::spawn_session(&opts(&local_plan(), cols, rows, dark, pane, wake, ipc_sock))
+        }
         PaneKind::Remote(target) => {
+            remote::validate_target(target)?;
             if meta.degraded {
                 let plan = remote_plan(target, false);
-                vtask::spawn_session(&opts(&plan, cols, rows, dark, pane, wake))
+                vtask::spawn_session(&opts(&plan, cols, rows, dark, pane, wake, ipc_sock))
             } else {
                 let plan = remote_plan(target, true);
-                vtask::spawn_session(&opts(&plan, cols, rows, dark, pane, wake))
+                vtask::spawn_session(&opts(&plan, cols, rows, dark, pane, wake, ipc_sock))
             }
         }
     }
@@ -276,18 +296,12 @@ pub struct FrameSync<'a> {
 /// `pump_all`, which its reader wake already schedules.
 pub fn sync_frame(sess: &mut Session, w: f32, h: f32, cell: CellSize) -> FrameSync<'_> {
     let (cols, rows) = compute_grid(w, h, cell.w, cell.h);
-    let stale_grid = {
-        let cur = vtask::frame_cached(sess);
-        cur.cols != cols || cur.rows != rows
-    };
-    if stale_grid {
+    let (cur_cols, cur_rows) = vtask::grid_size(sess);
+    if cur_cols != cols || cur_rows != rows {
         if let Err(e) = vtask::resize(sess, cols, rows, cell.w_px, cell.h_px) {
             warn!("resize: {e}");
         }
-        vtask::invalidate_frame(sess);
     }
-    // Read the generation AFTER the resize above bumped it (a rebuild by
-    // `frame_cached` does not move it), so key and snapshot agree.
     let gen = vtask::frame_gen(sess);
     FrameSync {
         gen,
@@ -295,9 +309,14 @@ pub fn sync_frame(sess: &mut Session, w: f32, h: f32, cell: CellSize) -> FrameSy
     }
 }
 
-/// OSC 0/2 title of a pane's session ("" when absent).
-pub fn osc_title(sess: &SessionMap, pane: PaneId) -> String {
-    sess.map.get(&pane).map(vtask::title).unwrap_or_default()
+/// Zero-allocation borrow of a pane's OSC 0/2 title ("" when absent).
+pub fn with_osc_title<R>(sess: &SessionMap, pane: PaneId, f: impl FnOnce(&str) -> R) -> R {
+    let title = sess
+        .map
+        .get(&pane)
+        .and_then(|s| s.term.title().ok())
+        .unwrap_or("");
+    f(title)
 }
 
 /// Observed exit code of a pane's child, if any.
@@ -413,12 +432,13 @@ mod tests {
             manual_title: None,
             degraded: false,
         };
-        assert!(spawn_meta(&meta, "dracula", 10, 5, 1, &None).is_ok());
+        assert!(spawn_meta(&meta, "dracula", 10, 5, 1, &None, None).is_ok());
     }
 
     #[test]
     fn local_pane_exports_its_notice_identity() {
-        let opts = opts(&local_plan(), 80, 24, true, 42, &None);
+        let sock = PathBuf::from("/tmp/test-term.sock");
+        let opts = opts(&local_plan(), 80, 24, true, 42, &None, Some(&sock));
         let shell = SessionOpts::local_shell(80, 24);
         assert_eq!(opts.argv, shell.argv);
         assert!(opts.env.contains(&format!("SHELL={}", opts.argv[0])));
@@ -426,5 +446,9 @@ mod tests {
             .env
             .iter()
             .any(|entry| entry == "TERMINATOR_PANE_ID=42"));
+        assert!(opts
+            .env
+            .iter()
+            .any(|entry| entry == "TERMINATOR_SOCK=/tmp/test-term.sock"));
     }
 }

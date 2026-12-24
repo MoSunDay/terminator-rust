@@ -18,7 +18,7 @@ mod row;
 
 pub(crate) use merge::bg_runs;
 pub(crate) use rect::{cursor_ink, run_rect};
-pub(crate) use row::BgRun;
+pub(crate) use row::{for_each_row_run, BgRun};
 
 #[cfg(test)]
 mod tests;

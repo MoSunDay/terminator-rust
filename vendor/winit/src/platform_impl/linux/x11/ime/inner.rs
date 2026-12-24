@@ -23,6 +23,10 @@ pub(crate) struct ImeInner {
     pub im: Option<InputMethod>,
     pub potential_input_methods: PotentialInputMethods,
     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
+    /// Desired IME-allowed flag per window, preserved across XIM server
+    /// destruction/recreation (`is_destroyed == true`) so `replace_im` never
+    /// silently resets windows to `allowed = false`.
+    pub desired_allowed: HashMap<ffi::Window, bool>,
     // WARNING: this is initially zeroed!
     pub destroy_callback: ffi::XIMCallback,
     pub event_sender: ImeEventSender,
@@ -30,6 +34,10 @@ pub(crate) struct ImeInner {
     // (i.e. if ibus/fcitx/etc. was terminated/restarted)
     pub is_destroyed: bool,
     pub is_fallback: bool,
+    /// Whether `XRegisterIMInstantiateCallback` is currently registered with
+    /// `self` as `client_data`; tracked to deduplicate registrations and ensure
+    /// `XUnregisterIMInstantiateCallback` runs before `ImeInner` is freed.
+    pub instantiate_callback_registered: bool,
     // Window that currently holds XIM focus so `replace_im` can re-focus the
     // recreated XIC after an XIM server restart without an alt-tab round-trip.
     pub focused_window: Option<ffi::Window>,
@@ -46,10 +54,12 @@ impl ImeInner {
             im: None,
             potential_input_methods,
             contexts: HashMap::new(),
+            desired_allowed: HashMap::new(),
             destroy_callback: unsafe { mem::zeroed() },
             event_sender,
             is_destroyed: false,
             is_fallback: false,
+            instantiate_callback_registered: false,
             focused_window: None,
         }
     }
@@ -70,9 +80,17 @@ impl ImeInner {
     }
 
     pub unsafe fn destroy_all_contexts_if_necessary(&self) -> Result<bool, XError> {
+        let mut first_err: Option<XError> = None;
         for context in self.contexts.values().flatten() {
-            unsafe { self.destroy_ic_if_necessary(context.ic)? };
+            if let Err(err) = unsafe { self.destroy_ic_if_necessary(context.ic) } {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(!self.is_destroyed)
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(!self.is_destroyed),
+        }
     }
 }

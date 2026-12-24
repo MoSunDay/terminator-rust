@@ -13,6 +13,16 @@ pub const MIN_RATIO: f32 = 0.05;
 /// Upper bound for a split ratio.
 pub const MAX_RATIO: f32 = 0.95;
 
+/// Normalize a split ratio into `MIN_RATIO..=MAX_RATIO`, mapping non-finite
+/// values (`NaN`, `±inf`) to `0.5` so split trees can never be poisoned.
+pub fn clamp_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_RATIO, MAX_RATIO)
+    } else {
+        0.5
+    }
+}
+
 /// A node of a tab's pane tree.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -155,11 +165,7 @@ pub fn split_pane_ratio(
     axis: Axis,
     ratio: f32,
 ) -> Option<PaneId> {
-    let ratio = if ratio.is_finite() {
-        ratio.clamp(MIN_RATIO, MAX_RATIO)
-    } else {
-        0.5
-    };
+    let ratio = clamp_ratio(ratio);
     if !contains_pane(&tree.tabs.get(tab)?.root, pane) {
         return None;
     }
@@ -177,24 +183,54 @@ pub fn split_pane_ratio(
     Some(new_id)
 }
 
-/// Axis of the innermost split containing `pane` (its direct parent).
-/// `None` when `pane` is the root pane or absent from the tree.
-pub fn parent_axis(node: &Node, pane: PaneId) -> Option<Axis> {
+/// Single-pass O(N) DFS helper for [`parent_axis`]: returns `(found, axis)`.
+fn parent_axis_rec(node: &Node, pane: PaneId) -> (bool, Option<Axis>) {
     match node {
-        Node::Pane { .. } => None,
+        Node::Pane { id } => (*id == pane, None),
         Node::Split {
             axis,
             first,
             second,
             ..
         } => {
-            if contains_pane(first, pane) {
-                parent_axis(first, pane).or(Some(*axis))
-            } else if contains_pane(second, pane) {
-                parent_axis(second, pane).or(Some(*axis))
-            } else {
-                None
+            let (found, inner) = parent_axis_rec(first, pane);
+            if found {
+                return (true, inner.or(Some(*axis)));
             }
+            let (found, inner) = parent_axis_rec(second, pane);
+            if found {
+                return (true, inner.or(Some(*axis)));
+            }
+            (false, None)
+        }
+    }
+}
+
+/// Axis of the innermost split containing `pane` (its direct parent).
+/// `None` when `pane` is the root pane or absent from the tree.
+pub fn parent_axis(node: &Node, pane: PaneId) -> Option<Axis> {
+    parent_axis_rec(node, pane).1
+}
+
+/// Single-pass O(N) DFS helper for [`parent_ratio`]: returns `(found, ratio)`.
+fn parent_ratio_rec(node: &Node, pane: PaneId) -> (bool, Option<f32>) {
+    match node {
+        Node::Pane { id } => (*id == pane, None),
+        Node::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            let (found, inner) = parent_ratio_rec(first, pane);
+            if found {
+                return (true, inner.or(Some(*ratio)));
+            }
+            let (found, inner) = parent_ratio_rec(second, pane);
+            if found {
+                return (true, inner.or(Some(*ratio)));
+            }
+            (false, None)
         }
     }
 }
@@ -202,50 +238,73 @@ pub fn parent_axis(node: &Node, pane: PaneId) -> Option<Axis> {
 /// Current ratio of the innermost split containing `pane` (see
 /// [`parent_axis`] for the `None` cases).
 pub fn parent_ratio(node: &Node, pane: PaneId) -> Option<f32> {
-    match node {
-        Node::Pane { .. } => None,
-        Node::Split {
-            ratio,
-            first,
-            second,
-            ..
-        } => {
-            if contains_pane(first, pane) {
-                parent_ratio(first, pane).or(Some(*ratio))
-            } else if contains_pane(second, pane) {
-                parent_ratio(second, pane).or(Some(*ratio))
-            } else {
-                None
-            }
-        }
-    }
+    parent_ratio_rec(node, pane).1
 }
 
-/// Sets the ratio of the innermost split containing `pane` (its direct
-/// parent), clamped to `MIN_RATIO..=MAX_RATIO`. Returns whether a parent
-/// split was found and updated.
-pub fn set_parent_ratio(node: &mut Node, pane: PaneId, ratio: f32) -> bool {
-    let clamped = ratio.clamp(MIN_RATIO, MAX_RATIO);
+/// Single-pass O(N) DFS helper for [`set_parent_ratio`]: returns `(found, updated)`.
+fn set_parent_ratio_rec(node: &mut Node, pane: PaneId, clamped: f32) -> (bool, bool) {
     match node {
-        Node::Pane { .. } => false,
+        Node::Pane { id } => (*id == pane, false),
         Node::Split {
             ratio: node_ratio,
             first,
             second,
             ..
         } => {
-            let child: &mut Node = if contains_pane(first, pane) {
-                first
-            } else if contains_pane(second, pane) {
-                second
-            } else {
-                return false;
-            };
-            if set_parent_ratio(child, pane, clamped) {
-                return true;
+            let (found, updated) = set_parent_ratio_rec(first, pane, clamped);
+            if found {
+                if !updated {
+                    *node_ratio = clamped;
+                }
+                return (true, true);
             }
-            *node_ratio = clamped;
-            true
+            let (found, updated) = set_parent_ratio_rec(second, pane, clamped);
+            if found {
+                if !updated {
+                    *node_ratio = clamped;
+                }
+                return (true, true);
+            }
+            (false, false)
+        }
+    }
+}
+
+/// Sets the ratio of the innermost split containing `pane` (its direct
+/// parent), clamped to `MIN_RATIO..=MAX_RATIO` (non-finite falls back to 0.5).
+/// Returns whether a parent split was found and updated.
+pub fn set_parent_ratio(node: &mut Node, pane: PaneId, ratio: f32) -> bool {
+    let clamped = clamp_ratio(ratio);
+    set_parent_ratio_rec(node, pane, clamped).1
+}
+
+/// Single-pass O(N) DFS helper for [`set_ratio_at_level`]: returns `(found, updated)`.
+fn set_ratio_at_level_rec(
+    node: &mut Node,
+    pane: PaneId,
+    level: usize,
+    clamped: f32,
+) -> (bool, bool) {
+    match node {
+        Node::Pane { id } => (*id == pane, false),
+        Node::Split {
+            ratio: node_ratio,
+            first,
+            second,
+            ..
+        } => {
+            if level == 0 {
+                if contains_pane(first, pane) || contains_pane(second, pane) {
+                    *node_ratio = clamped;
+                    return (true, true);
+                }
+                return (false, false);
+            }
+            let (found, updated) = set_ratio_at_level_rec(first, pane, level - 1, clamped);
+            if found {
+                return (true, updated);
+            }
+            set_ratio_at_level_rec(second, pane, level - 1, clamped)
         }
     }
 }
@@ -255,30 +314,8 @@ pub fn set_parent_ratio(node: &mut Node, pane: PaneId, ratio: f32) -> bool {
 /// level 1 the next one down, and so on. Returns false when `pane` is
 /// missing or the path has no split at that level.
 pub fn set_ratio_at_level(node: &mut Node, pane: PaneId, level: usize, ratio: f32) -> bool {
-    if !contains_pane(node, pane) {
-        return false;
-    }
-    let clamped = ratio.clamp(MIN_RATIO, MAX_RATIO);
-    match node {
-        Node::Pane { .. } => false,
-        Node::Split {
-            ratio: node_ratio,
-            first,
-            second,
-            ..
-        } => {
-            if level == 0 {
-                *node_ratio = clamped;
-                return true;
-            }
-            let child: &mut Node = if contains_pane(first, pane) {
-                first
-            } else {
-                second
-            };
-            set_ratio_at_level(child, pane, level - 1, clamped)
-        }
-    }
+    let clamped = clamp_ratio(ratio);
+    set_ratio_at_level_rec(node, pane, level, clamped).1
 }
 
 #[cfg(test)]
@@ -477,5 +514,17 @@ mod tests {
         assert!(split_pane_ratio(&mut tree, 0, 2, Axis::Vertical, f32::NAN).is_some());
         let root = &tree.tabs[0].root;
         assert_eq!(parent_ratio(root, 2), Some(0.5));
+    }
+
+    #[test]
+    fn non_finite_ratios_never_poison_split_nodes() {
+        let mut tree = three_panes();
+        let root = &mut tree.tabs[0].root;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(set_parent_ratio(root, 1, bad));
+            assert_eq!(parent_ratio(root, 1), Some(0.5));
+            assert!(set_ratio_at_level(root, 1, 0, bad));
+            assert_eq!(parent_ratio(root, 2), Some(0.5));
+        }
     }
 }

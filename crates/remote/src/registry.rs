@@ -2,7 +2,12 @@
 //! pane can be reconnected to the same named remote session with state intact.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum registry file size loaded (1 MiB) to bound memory on corrupt files.
+const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
 
 use anyhow::Context;
 use log::warn;
@@ -30,11 +35,11 @@ pub fn default_registry_path() -> PathBuf {
     paths::migrate_legacy("sessions.json")
 }
 
-/// Read the registry. A missing file yields an empty list; so does
-/// malformed content (logged as a warning). Never panics.
+/// Read the registry (capped at 1 MiB). A missing file yields an empty list;
+/// so does oversized or malformed content (logged as a warning). Never panics.
 pub fn load_registry(path: &Path) -> Vec<RemoteTarget> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
             warn!(
@@ -44,6 +49,22 @@ pub fn load_registry(path: &Path) -> Vec<RemoteTarget> {
             return Vec::new();
         }
     };
+    let mut raw = String::new();
+    if let Err(e) = file.take(MAX_REGISTRY_BYTES + 1).read_to_string(&mut raw) {
+        warn!(
+            "remote registry {} unreadable: {e}; starting empty",
+            path.display()
+        );
+        return Vec::new();
+    }
+    if (raw.len() as u64) > MAX_REGISTRY_BYTES {
+        warn!(
+            "remote registry {} exceeds {} bytes limit; starting empty",
+            path.display(),
+            MAX_REGISTRY_BYTES
+        );
+        return Vec::new();
+    }
     match serde_json::from_str(&raw) {
         Ok(targets) => targets,
         Err(e) => {
@@ -56,8 +77,8 @@ pub fn load_registry(path: &Path) -> Vec<RemoteTarget> {
     }
 }
 
-/// Write the registry atomically (tmp file + rename), creating parent
-/// directories as needed.
+/// Write the registry atomically (0o600 tmp file + fsync + rename), creating
+/// parent directories as needed.
 pub fn save_registry(path: &Path, targets: &[RemoteTarget]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -67,20 +88,39 @@ pub fn save_registry(path: &Path, targets: &[RemoteTarget]) -> anyhow::Result<()
     }
     let json = serde_json::to_string_pretty(targets).context("serialize remote registry")?;
     let tmp = tmp_sibling(path);
-    fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("write registry tmp file {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("publish registry file {}", path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write registry tmp file {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("publish registry file {}", path.display()));
+    }
     Ok(())
 }
 
-/// Sibling temp path unique to this process so concurrent writers do not
-/// clobber each other's staging file.
+/// Sibling temp path unique per call (PID + atomic sequence) so concurrent
+/// threads in the same process never clobber each other's staging file.
 fn tmp_sibling(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "sessions.json".to_string());
-    path.with_file_name(format!("{name}.{}.tmp", std::process::id()))
+    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
 /// Identity of a target: same host + user + port + session means
@@ -107,21 +147,25 @@ pub fn find_target<'a>(
         .find(|t| t.host == host && t.session_name == session)
 }
 
+/// Cap suggested session names so `$HOME/.terminator-rust/sessions/<name>.sock`
+/// stays safely below Unix `sun_path` limits (104B macOS / 108B Linux).
+const MAX_SUGGESTED_NAME: usize = 48;
+
 /// Turn a free-form label into a session name: ASCII lowercase, digits
 /// and `-` separators only. Falls back to `term-rust` when empty.
 pub fn suggest_session_name(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
+    let mut out = String::with_capacity(label.len().min(MAX_SUGGESTED_NAME));
     let mut pending_sep = false;
     for ch in label.chars() {
         if ch.is_ascii_alphanumeric() {
             if pending_sep && !out.is_empty() {
-                if out.len() == 80 {
+                if out.len() == MAX_SUGGESTED_NAME {
                     break;
                 }
                 out.push('-');
             }
             pending_sep = false;
-            if out.len() == 80 {
+            if out.len() == MAX_SUGGESTED_NAME {
                 break;
             }
             out.push(ch.to_ascii_lowercase());
@@ -284,6 +328,46 @@ mod tests {
         assert_eq!(suggest_session_name(""), "term-rust");
         assert_eq!(suggest_session_name("!!!"), "term-rust");
         assert_eq!(suggest_session_name("____"), "term-rust");
-        assert_eq!(suggest_session_name(&"a".repeat(100)).len(), 80);
+        assert_eq!(
+            suggest_session_name(&"a".repeat(100)).len(),
+            MAX_SUGGESTED_NAME
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_leave_no_tmp_files_and_rename_failure_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "zt-remote-registry-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("sessions.json");
+        std::thread::scope(|s| {
+            for i in 0..4u16 {
+                let p = path.clone();
+                s.spawn(move || {
+                    for j in 0..10 {
+                        let t = target("T", "h", None, Some(2200 + i), &format!("s-{j}"));
+                        save_registry(&p, &[t]).expect("concurrent save");
+                    }
+                });
+            }
+        });
+        assert!(!load_registry(&path).is_empty());
+
+        // Attempting to publish onto an existing directory fails rename and must
+        // clean up the staging `.tmp` file.
+        let bad_target = dir.join("is-a-dir");
+        fs::create_dir_all(&bad_target).expect("bad_target dir");
+        assert!(save_registry(&bad_target, &[]).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

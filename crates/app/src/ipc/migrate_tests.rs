@@ -244,3 +244,28 @@ fn a_refused_offer_restores_the_pane_locally() {
     session_map::terminate(&mut app.sess, id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn self_migration_to_own_socket_is_rejected_immediately() {
+    let dir = scratch("self");
+    let sock = dir.join("own.sock");
+    let _listener = UnixListener::bind(&sock).expect("bind");
+    let (mut app, id) = app_with_shell(None);
+    app.ipc_sock = Some(sock.clone());
+    let t0 = std::time::Instant::now();
+    let resp = migrate_out(
+        &mut app,
+        PaneSelector::Id(id),
+        sock.to_string_lossy().into_owned(),
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "self-migration must fail immediately without 5s deadlock"
+    );
+    match resp {
+        Response::Error { message } => assert!(message.contains("same instance"), "{message}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    session_map::terminate(&mut app.sess, id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

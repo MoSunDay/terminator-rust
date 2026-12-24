@@ -32,6 +32,7 @@
 //! started the X11 panel chase (16ms repaint loop + X round-trips) for as
 //! long as any editor kept focus, with no composition in flight.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use egui::{Context, Rect};
@@ -43,6 +44,13 @@ use crate::state::{Data, WindowUi};
 mod popup;
 #[cfg(target_os = "linux")]
 mod x11;
+
+/// Process-lifetime memoized check for Wayland display (avoids scanning the
+/// process environment table on every frame/poll).
+pub(crate) fn is_wayland() -> bool {
+    static WAYLAND: OnceLock<bool> = OnceLock::new();
+    *WAYLAND.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
 
 /// Re-arm XIM for the composition after a commit/reset (module note).
 /// Runs for pane AND rename-editor events: on winit X11, ibus's XIM
@@ -58,6 +66,9 @@ mod x11;
 pub(crate) fn restart_after_commit(ctx: &Context, ui: &mut crate::state::WindowUi) {
     #[cfg(target_os = "linux")]
     {
+        if is_wayland() {
+            return;
+        }
         // Phase 2 of finish_rearm (see below): 2 = bounce out pending.
         ui.ime_rearm = 2;
         ctx.request_repaint();
@@ -74,24 +85,30 @@ pub(crate) fn restart_after_commit(ctx: &Context, ui: &mut crate::state::WindowU
 /// on an already-focused window is harmless.
 pub(crate) fn finish_rearm(ctx: &Context, ui: &mut crate::state::WindowUi) {
     #[cfg(target_os = "linux")]
-    match ui.ime_rearm {
-        0 | 1 => {
+    {
+        if is_wayland() {
             ui.ime_rearm = 0;
+            return;
         }
-        2 => {
-            if x11::begin_focus_bounce() {
-                ui.ime_rearm = 3;
-            } else {
-                // Focus is not on our window right now: the FocusIn
-                // that eventually lands will XSetICFocus for us, so a
-                // bounce is unnecessary. Done.
+        match ui.ime_rearm {
+            0 | 1 => {
                 ui.ime_rearm = 0;
             }
-            ctx.request_repaint();
-        }
-        _ => {
-            ui.ime_rearm = 0;
-            x11::finish_focus_bounce();
+            2 => {
+                if x11::begin_focus_bounce() {
+                    ui.ime_rearm = 3;
+                } else {
+                    // Focus is not on our window right now: the FocusIn
+                    // that eventually lands will XSetICFocus for us, so a
+                    // bounce is unnecessary. Done.
+                    ui.ime_rearm = 0;
+                }
+                ctx.request_repaint();
+            }
+            _ => {
+                ui.ime_rearm = 0;
+                x11::finish_focus_bounce();
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -131,7 +148,7 @@ pub fn anchor_rect(cell: Rect, spot_at_baseline: bool) -> Rect {
 /// Linux/X11 yes (winit ignores the rect size); Wayland and every other
 /// platform consume the whole rect.
 fn spot_at_baseline() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    cfg!(target_os = "linux") && !is_wayland()
 }
 
 // Follow the terminal's current cursor, remembering it across hidden-cursor

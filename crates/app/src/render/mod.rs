@@ -6,7 +6,7 @@ pub mod colors;
 pub mod dropzone;
 pub mod frame_cpu;
 pub mod grid;
-mod ink;
+pub(crate) mod ink;
 pub mod preedit;
 pub mod present;
 pub mod row_cache;

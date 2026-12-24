@@ -9,8 +9,48 @@ use x11rb::protocol::xproto;
 
 static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) fn save_and_set_locale_modifiers(
+    xconn: &Arc<XConnection>,
+    locale_modifiers: Option<&CStr>,
+) -> Option<CString> {
+    let mods = locale_modifiers?;
+    let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = unsafe {
+        let ptr = (xconn.xlib.XSetLocaleModifiers)(ptr::null());
+        (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_owned())
+    };
+    unsafe { (xconn.xlib.XSetLocaleModifiers)(mods.as_ptr()) };
+    prev
+}
+
+pub(crate) fn restore_locale_modifiers(xconn: &Arc<XConnection>, prev: Option<CString>) {
+    if let Some(prev) = prev {
+        let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { (xconn.xlib.XSetLocaleModifiers)(prev.as_ptr()) };
+    }
+}
+
+pub(crate) fn with_locale_modifiers<R>(
+    xconn: &Arc<XConnection>,
+    locale_modifiers: Option<&CStr>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = locale_modifiers.and_then(|mods| unsafe {
+        let ptr = (xconn.xlib.XSetLocaleModifiers)(ptr::null());
+        let saved = (!ptr.is_null()).then(|| CStr::from_ptr(ptr).to_owned());
+        (xconn.xlib.XSetLocaleModifiers)(mods.as_ptr());
+        saved
+    });
+    let result = f();
+    if let Some(prev) = prev {
+        unsafe { (xconn.xlib.XSetLocaleModifiers)(prev.as_ptr()) };
+    }
+    result
+}
+
 unsafe fn open_im(xconn: &Arc<XConnection>, locale_modifiers: &CStr) -> Option<ffi::XIM> {
-    let _lock = GLOBAL_LOCK.lock();
+    let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // XSetLocaleModifiers returns...
     // * The current locale modifiers if it's given a NULL pointer.
@@ -301,6 +341,10 @@ impl PotentialInputMethods {
             // fcitx in a running application.
             _xim_servers: unsafe { get_xim_servers(xconn) },
         }
+    }
+
+    pub(crate) fn xmodifiers_c_string(&self) -> Option<CString> {
+        self.xmodifiers.as_ref().map(|im| im.name.c_string.clone())
     }
 
     // This resets the `successful` field of every potential input method, ensuring we have

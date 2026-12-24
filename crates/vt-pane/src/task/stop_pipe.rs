@@ -12,6 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Outcome of waiting for PTY readability or a stop signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum PollStatus {
     /// Master fd has data or hangup ready to read.
     Ready,
@@ -21,6 +22,107 @@ pub(crate) enum PollStatus {
     Interrupted,
     /// Fatal poll error.
     Error,
+}
+
+/// Detailed readiness events from [`poll_io`], supporting both read/write
+/// readiness on the master PTY fd and non-destructive wakeups on `stop_rx`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PollIo {
+    pub readable: bool,
+    pub writable: bool,
+    pub wake_signaled: bool,
+    pub wake_hup: bool,
+    pub interrupted: bool,
+    pub error: bool,
+}
+
+/// Drain all pending wake bytes from `stop_rx` (non-blocking) so a write-queue
+/// wakeup does not immediately re-trigger `poll`.
+pub(crate) fn drain_pipe(rx: Option<&OwnedFd>) {
+    let Some(fd) = rx else {
+        return;
+    };
+    let mut scratch = [0u8; 64];
+    loop {
+        // SAFETY: non-blocking read into a valid stack buffer.
+        let n = unsafe { libc::read(fd.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+/// Wait until `master_fd` is readable/writable/hung-up or `stop_rx` signals.
+/// `want_read` may be false when the coalescing read buffer is full so
+/// outbound `POLLOUT` writes and `stop_rx` wakeups still make progress.
+/// When `stop_rx` is `None`, falls back to a 200ms timed poll.
+pub(crate) fn poll_io(
+    master_fd: RawFd,
+    stop_rx: Option<&OwnedFd>,
+    want_read: bool,
+    want_write: bool,
+) -> PollIo {
+    let mut events = 0;
+    if want_read {
+        events |= libc::POLLIN;
+    }
+    if want_write {
+        events |= libc::POLLOUT;
+    }
+    // POSIX poll(2) still reports POLLHUP/POLLERR even when events == 0.
+    // Ignore master_fd (fd = -1) whenever neither read nor write is wanted so
+    // a hung-up child under read backpressure cannot spin at 100% CPU.
+    let poll_master_fd = if want_read || want_write {
+        master_fd
+    } else {
+        -1
+    };
+    let mut pfds = [
+        libc::pollfd {
+            fd: poll_master_fd,
+            events,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stop_rx.map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let (nfds, timeout) = if stop_rx.is_some() { (2, -1) } else { (1, 200) };
+    // SAFETY: `pfds` has at least `nfds` valid entries.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::EINTR) {
+            PollIo {
+                interrupted: true,
+                ..PollIo::default()
+            }
+        } else {
+            PollIo {
+                error: true,
+                ..PollIo::default()
+            }
+        };
+    }
+    if rc == 0 {
+        return PollIo::default();
+    }
+    let mrev = pfds[0].revents;
+    let wrev = if stop_rx.is_some() {
+        pfds[1].revents
+    } else {
+        0
+    };
+    PollIo {
+        readable: (mrev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+        writable: (mrev & libc::POLLOUT) != 0,
+        wake_signaled: wrev != 0,
+        wake_hup: (wrev & (libc::POLLHUP | libc::POLLNVAL)) != 0,
+        interrupted: false,
+        error: (mrev & libc::POLLNVAL) != 0,
+    }
 }
 
 fn configure_fd(fd: RawFd) -> bool {
@@ -68,6 +170,7 @@ pub(crate) fn signal(tx: Option<&OwnedFd>) {
 
 /// Park until `master_fd` is readable/hung-up or `stop_rx` signals/closes.
 /// When `stop_rx` is `None`, falls back to a 200ms timed poll.
+#[allow(dead_code)]
 pub(crate) fn poll_master(master_fd: RawFd, stop_rx: Option<&OwnedFd>) -> PollStatus {
     let mut pfds = [
         libc::pollfd {
@@ -140,5 +243,29 @@ mod tests {
             poll_master(master_rx.as_raw_fd(), Some(&stop_rx)),
             PollStatus::Ready
         );
+    }
+
+    #[test]
+    fn poll_io_reports_error_on_pollnval() {
+        let (stop_rx, _stop_tx) = open().expect("stop pipe");
+        // Use a high, never-opened fd rather than a closed fd number that a
+        // parallel test thread could immediately recycle.
+        let ev = poll_io(999_999, Some(&stop_rx), true, false);
+        assert!(ev.error, "expected POLLNVAL -> error: {ev:?}");
+    }
+
+    #[test]
+    fn poll_io_ignores_pollhup_when_backpressured() {
+        let (master_rx, master_tx) = open().expect("master pipe");
+        drop(master_tx); // master_rx now permanently has POLLHUP
+        let (stop_rx, stop_tx) = open().expect("stop pipe");
+        let h = thread::spawn(move || poll_io(master_rx.as_raw_fd(), Some(&stop_rx), false, false));
+        thread::sleep(Duration::from_millis(25));
+        let t0 = Instant::now();
+        signal(Some(&stop_tx));
+        let ev = h.join().expect("join");
+        assert!(ev.wake_signaled, "expected wake signal: {ev:?}");
+        assert!(!ev.readable, "must not report POLLHUP while paused: {ev:?}");
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 }

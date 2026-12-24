@@ -34,14 +34,14 @@ extern "C" fn preedit_start_callback(
     client_data: ffi::XPointer,
     _call_data: ffi::XPointer,
 ) -> i32 {
+    if client_data.is_null() {
+        return -1;
+    }
     let client_data = unsafe { &mut *(client_data as *mut ImeContextClientData) };
 
     client_data.text.clear();
     client_data.cursor_pos = 0;
-    client_data
-        .event_sender
-        .send((client_data.window, ImeEvent::Start))
-        .expect("failed to send preedit start event");
+    let _ = client_data.event_sender.send((client_data.window, ImeEvent::Start));
     -1
 }
 
@@ -51,16 +51,16 @@ extern "C" fn preedit_done_callback(
     client_data: ffi::XPointer,
     _call_data: ffi::XPointer,
 ) {
+    if client_data.is_null() {
+        return;
+    }
     let client_data = unsafe { &mut *(client_data as *mut ImeContextClientData) };
 
     // Drop text buffer and reset cursor position on done.
     client_data.text = Vec::new();
     client_data.cursor_pos = 0;
 
-    client_data
-        .event_sender
-        .send((client_data.window, ImeEvent::End))
-        .expect("failed to send preedit end event");
+    let _ = client_data.event_sender.send((client_data.window, ImeEvent::End));
 }
 
 fn calc_byte_position(text: &[char], pos: usize) -> usize {
@@ -73,13 +73,32 @@ extern "C" fn preedit_draw_callback(
     client_data: ffi::XPointer,
     call_data: ffi::XPointer,
 ) {
+    if client_data.is_null() || call_data.is_null() {
+        return;
+    }
     let client_data = unsafe { &mut *(client_data as *mut ImeContextClientData) };
     let call_data = unsafe { &mut *(call_data as *mut XIMPreeditDrawCallbackStruct) };
-    client_data.cursor_pos = call_data.caret as usize;
 
-    let chg_range =
-        call_data.chg_first as usize..(call_data.chg_first + call_data.chg_length) as usize;
-    if chg_range.start > client_data.text.len() || chg_range.end > client_data.text.len() {
+    let (Ok(chg_start), Ok(chg_len)) =
+        (usize::try_from(call_data.chg_first), usize::try_from(call_data.chg_length))
+    else {
+        tracing::warn!(
+            "negative chg range: buffer length={}, chg_first={} chg_length={}",
+            client_data.text.len(),
+            call_data.chg_first,
+            call_data.chg_length
+        );
+        return;
+    };
+    let Some(chg_end) = chg_start.checked_add(chg_len) else {
+        tracing::warn!(
+            "overflowing chg range: chg_first={} chg_length={}",
+            call_data.chg_first,
+            call_data.chg_length
+        );
+        return;
+    };
+    if chg_start > client_data.text.len() || chg_end > client_data.text.len() {
         tracing::warn!(
             "invalid chg range: buffer length={}, but chg_first={} chg_length={}",
             client_data.text.len(),
@@ -88,6 +107,7 @@ extern "C" fn preedit_draw_callback(
         );
         return;
     }
+    client_data.cursor_pos = usize::try_from(call_data.caret).unwrap_or(0);
 
     // NULL indicate text deletion
     let mut new_chars = if call_data.text.is_null() {
@@ -106,21 +126,18 @@ extern "C" fn preedit_draw_callback(
 
         let new_text = unsafe { CStr::from_ptr(new_text) };
 
-        String::from(new_text.to_str().expect("Invalid UTF-8 String from IME")).chars().collect()
+        String::from_utf8_lossy(new_text.to_bytes()).chars().collect()
     };
-    let mut old_text_tail = client_data.text.split_off(chg_range.end);
-    client_data.text.truncate(chg_range.start);
+    let mut old_text_tail = client_data.text.split_off(chg_end);
+    client_data.text.truncate(chg_start);
     client_data.text.append(&mut new_chars);
     client_data.text.append(&mut old_text_tail);
     let cursor_byte_pos = calc_byte_position(&client_data.text, client_data.cursor_pos);
 
-    client_data
-        .event_sender
-        .send((
-            client_data.window,
-            ImeEvent::Update(client_data.text.iter().collect(), cursor_byte_pos),
-        ))
-        .expect("failed to send preedit update event");
+    let _ = client_data.event_sender.send((
+        client_data.window,
+        ImeEvent::Update(client_data.text.iter().collect(), cursor_byte_pos),
+    ));
 }
 
 /// Handling of cursor movements in preedit text.
@@ -129,20 +146,23 @@ extern "C" fn preedit_caret_callback(
     client_data: ffi::XPointer,
     call_data: ffi::XPointer,
 ) {
+    if client_data.is_null() || call_data.is_null() {
+        return;
+    }
     let client_data = unsafe { &mut *(client_data as *mut ImeContextClientData) };
     let call_data = unsafe { &mut *(call_data as *mut XIMPreeditCaretCallbackStruct) };
 
     if call_data.direction == ffi::XIMCaretDirection::XIMAbsolutePosition {
-        client_data.cursor_pos = call_data.position as usize;
+        let Ok(position) = usize::try_from(call_data.position) else {
+            return;
+        };
+        client_data.cursor_pos = position;
         let cursor_byte_pos = calc_byte_position(&client_data.text, client_data.cursor_pos);
 
-        client_data
-            .event_sender
-            .send((
-                client_data.window,
-                ImeEvent::Update(client_data.text.iter().collect(), cursor_byte_pos),
-            ))
-            .expect("failed to send preedit update event");
+        let _ = client_data.event_sender.send((
+            client_data.window,
+            ImeEvent::Update(client_data.text.iter().collect(), cursor_byte_pos),
+        ));
     }
 }
 
@@ -207,7 +227,7 @@ impl ImeContext {
 
         let style = if allowed { im.preedit_style } else { im.none_style };
 
-        let ic = match style as _ {
+        let ic = match match style as _ {
             Style::Preedit(style) => unsafe {
                 ImeContext::create_preedit_ic(
                     xconn,
@@ -223,10 +243,19 @@ impl ImeContext {
             Style::None(style) => unsafe {
                 ImeContext::create_none_ic(xconn, im.im, style, window)
             },
-        }
-        .ok_or(ImeContextCreationError::Null)?;
+        } {
+            Some(ic) => ic,
+            None => {
+                drop(unsafe { Box::from_raw(client_data) });
+                return Err(ImeContextCreationError::Null);
+            },
+        };
 
-        xconn.check_errors().map_err(ImeContextCreationError::XError)?;
+        if let Err(err) = xconn.check_errors() {
+            let _ = unsafe { super::inner::destroy_ic(xconn, ic) };
+            drop(unsafe { Box::from_raw(client_data) });
+            return Err(ImeContextCreationError::XError(err));
+        }
 
         let mut context = ImeContext {
             ic,
@@ -284,8 +313,7 @@ impl ImeContext {
                 &(preedit_callbacks.draw_callback) as *const _,
                 ptr::null_mut::<()>(),
             )
-        })
-        .expect("XVaCreateNestedList returned NULL");
+        })?;
 
         let ic = unsafe {
             (xconn.xlib.XCreateIC)(
@@ -354,7 +382,7 @@ impl ImeContext {
         self.ic_spot = ffi::XPoint { x, y };
 
         unsafe {
-            let preedit_attr = util::memory::XSmartPointer::new(
+            let Some(preedit_attr) = util::memory::XSmartPointer::new(
                 xconn,
                 (xconn.xlib.XVaCreateNestedList)(
                     0,
@@ -362,8 +390,9 @@ impl ImeContext {
                     &self.ic_spot,
                     ptr::null_mut::<()>(),
                 ),
-            )
-            .expect("XVaCreateNestedList returned NULL");
+            ) else {
+                return;
+            };
 
             (xconn.xlib.XSetICValues)(
                 self.ic,

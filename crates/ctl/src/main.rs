@@ -5,6 +5,8 @@
 
 mod args;
 mod args_extra;
+#[cfg(test)]
+mod bench_hotpaths;
 mod cmd_oc;
 mod format;
 mod procfs;
@@ -99,13 +101,25 @@ fn dispatch(cli: Cli, socket: Option<&str>) -> Result<()> {
         }
         Cli::Notice => notice_cmd(),
         Cli::Instances { json, all } => {
+            let paths = uds::discover();
+            // Probe all candidate sockets concurrently so N dead/slow sockets
+            // cost 1x PROBE_TIMEOUT instead of N x PROBE_TIMEOUT.
+            let answers: Vec<_> = std::thread::scope(|s| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|p| s.spawn(move || uds::probe(p, uds::PROBE_TIMEOUT)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            });
             let mut rows = Vec::new();
-            for path in uds::discover() {
-                let answer = uds::probe(&path, uds::PROBE_TIMEOUT);
+            for (path, answer) in paths.iter().zip(answers.iter()) {
                 if !all && answer.is_none() {
                     continue;
                 }
-                rows.push(format::instance_row(&path, answer.as_ref()));
+                rows.push(format::instance_row(path, answer.as_ref()));
             }
             let out = if json {
                 format::instances_json(&rows)

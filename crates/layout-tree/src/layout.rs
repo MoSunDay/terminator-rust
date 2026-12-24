@@ -51,10 +51,17 @@ fn layout_node(node: &Node, area: Rect, divider_w: f32, out: &mut Vec<(PaneId, R
 }
 
 /// Terminal-content area of a pane rect: the pane rect minus its header strip.
+/// Origin stays clamped inside `pane` when `pane.h < pane_header_h`.
 pub fn content_rect(pane: Rect, pane_header_h: f32) -> Rect {
+    let h = pane.h.max(0.0);
+    let header = if pane_header_h.is_finite() {
+        pane_header_h.clamp(0.0, h)
+    } else {
+        0.0
+    };
     Rect {
-        y: pane.y + pane_header_h,
-        h: (pane.h - pane_header_h).max(0.0),
+        y: pane.y + header,
+        h: (h - header).max(0.0),
         ..pane
     }
 }
@@ -65,10 +72,26 @@ pub fn content_rect(pane: Rect, pane_header_h: f32) -> Rect {
 /// Points that fall into a divider gap or outside `area` return `None`. On
 /// rects sharing an edge, the pane earlier in tree order wins.
 pub fn pane_at(tab: &Tab, area: Rect, px: f32, py: f32) -> Option<PaneId> {
-    layout_tab(tab, area, 0.0, DEFAULT_DIVIDER_W)
-        .into_iter()
-        .find(|(_, r)| rect_contains(*r, px, py))
-        .map(|(id, _)| id)
+    pane_at_node(&tab.root, area, DEFAULT_DIVIDER_W, px, py)
+}
+
+fn pane_at_node(node: &Node, area: Rect, divider_w: f32, px: f32, py: f32) -> Option<PaneId> {
+    if !rect_contains(area, px, py) {
+        return None;
+    }
+    match node {
+        Node::Pane { id } => Some(*id),
+        Node::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let (first_area, second_area) = split_rect_gapped(area, *axis, *ratio, divider_w);
+            pane_at_node(first, first_area, divider_w, px, py)
+                .or_else(|| pane_at_node(second, second_area, divider_w, px, py))
+        }
+    }
 }
 
 #[cfg(test)]

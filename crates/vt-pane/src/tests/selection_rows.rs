@@ -246,3 +246,67 @@ fn drag_right_after_press_without_a_rebuild_stays_scoped() {
     assert!(sess.cache_valid && !sess.cache_full && sess.pending_rows.is_none());
     let _ = after;
 }
+
+#[test]
+fn clear_selection_after_scroll_leaves_zero_ghost_highlights() {
+    let Some(mut sess) = session() else { return };
+    // Push enough lines into scrollback so we can scroll viewport up.
+    for i in 0..20 {
+        sess.term.vt_write(format!("line-{i:02}\r\n").as_bytes());
+    }
+    task::invalidate_frame_rows(&mut sess);
+    task::frame_cached(&mut sess);
+
+    // Select rows 4..6, then render.
+    let (y4, y6) = (row_y(&sess, 4), row_y(&sess, 6));
+    vmouse::select_press(&mut sess, 4.0, y4).unwrap();
+    vmouse::select_drag(&mut sess, 40.0, y6, false).unwrap();
+    vmouse::select_release(&mut sess, 40.0, y6).unwrap();
+    task::frame_cached(&mut sess);
+
+    // Scroll up 3 lines (selection moves to rows 7.. or out/shifted) and render.
+    sess.term
+        .scroll_viewport(libghostty_vt::terminal::ScrollViewport::Delta(-3));
+    task::invalidate_frame(&mut sess);
+    task::frame_cached(&mut sess);
+
+    // Now clear selection: NO cell anywhere in the cached frame may remain selected.
+    vmouse::clear_selection(&mut sess);
+    let cached = task::frame_cached(&mut sess);
+    let any_selected = cached.cells.iter().flatten().any(|c| c.selected);
+    assert!(
+        !any_selected,
+        "ghost selection survived clear_selection after scroll"
+    );
+}
+
+#[test]
+fn triple_click_wrapped_line_clears_all_rows_without_ghosts() {
+    let opts = SessionOpts::command(10, 8, vec!["true".to_string()]);
+    let Ok(mut sess) = task::spawn_session(&opts) else {
+        return;
+    };
+    // 45-char line wraps across 5 rows on a 10-col grid.
+    sess.term
+        .vt_write(b"0123456789abcdefghijABCDEFGHIJklmnopqrstUVWXY");
+    task::invalidate_frame_rows(&mut sess);
+    task::frame_cached(&mut sess);
+
+    let y0 = row_y(&sess, 0);
+    vmouse::select_press(&mut sess, 4.0, y0).unwrap();
+    vmouse::select_press(&mut sess, 4.0, y0).unwrap();
+    vmouse::select_press(&mut sess, 4.0, y0).unwrap();
+    vmouse::select_release(&mut sess, 4.0, y0).unwrap();
+    let f = task::frame_cached(&mut sess);
+    assert!(
+        f.cells[4].iter().any(|c| c.selected),
+        "triple-click should select through wrapped row 4"
+    );
+
+    vmouse::clear_selection(&mut sess);
+    let after = task::frame_cached(&mut sess);
+    assert!(
+        !after.cells.iter().flatten().any(|c| c.selected),
+        "triple-click wrapped rows left ghost selection after clear"
+    );
+}

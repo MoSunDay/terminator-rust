@@ -3,11 +3,13 @@
 //! Everything here runs on the UI thread (called from
 //! [`super::server::drain`]) and therefore touches sessions directly.
 
+use std::borrow::Cow;
+use std::os::fd::OwnedFd;
+
 use ipc_proto::{CaptureOut, PaneInfo, PaneSelector, Request, Response};
 use layout_tree::PaneId;
 use log::warn;
 use remote::PaneKind;
-use std::os::fd::OwnedFd;
 use vt_pane::task as vtask;
 
 use crate::session_map::SessionMap;
@@ -56,70 +58,70 @@ pub fn execute(req: Request, fds: Vec<OwnedFd>, payload: Vec<u8>, data: &mut Dat
 /// All panes in display order with live-session facts folded in; panes
 /// without a session are still listed (zeros / empty fields).
 fn list(st: &AppState, sess: &mut SessionMap) -> Response {
-    let mut ids: Vec<PaneId> = Vec::new();
-    let mut window_of: std::collections::BTreeMap<PaneId, u64> = Default::default();
+    let mut ordered: Vec<(PaneId, u64)> = Vec::with_capacity(st.panes.len());
+    let mut tab_ids: Vec<PaneId> = Vec::with_capacity(8);
     for w in &st.windows {
         for tab in &w.tree.tabs {
-            layout_tree::pane_ids(&tab.root, &mut ids);
-        }
-        for id in &ids {
-            window_of.entry(*id).or_insert(w.id);
+            tab_ids.clear();
+            layout_tree::pane_ids(&tab.root, &mut tab_ids);
+            for &id in &tab_ids {
+                ordered.push((id, w.id));
+            }
         }
     }
-    ids.dedup();
-    let panes = ids
-        .iter()
-        .filter_map(|id| {
-            let meta = st.panes.get(id)?;
-            let kind = match &meta.kind {
-                PaneKind::Local => "local".to_string(),
-                PaneKind::Remote(t) => format!("remote:{}", t.host),
-            };
-            let mut info = PaneInfo {
-                id: *id,
-                name: meta.manual_title.clone(),
-                kind,
-                osc_title: String::new(),
-                cols: 0,
-                rows: 0,
-                pid: 0,
-                alive: false,
-                exit: None,
-                window: window_of.get(id).copied().unwrap_or(0),
-            };
-            if let Some(s) = sess.map.get_mut(id) {
-                info.osc_title = vtask::title(s);
-                info.pid = vtask::child_pid(s);
-                info.exit = s.exit;
-                info.alive = s.exit.is_none();
-                if let Ok(f) = vtask::frame(s) {
-                    info.cols = f.cols;
-                    info.rows = f.rows;
-                }
-            }
-            Some(info)
-        })
-        .collect();
+    ordered.dedup_by_key(|(id, _)| *id);
+    let mut panes = Vec::with_capacity(ordered.len());
+    for (id, win_id) in ordered {
+        let Some(meta) = st.panes.get(&id) else {
+            continue;
+        };
+        let kind: Cow<'static, str> = match &meta.kind {
+            PaneKind::Local => Cow::Borrowed("local"),
+            PaneKind::Remote(t) => Cow::Owned(format!("remote:{}", t.host)),
+        };
+        let mut info = PaneInfo {
+            id,
+            name: meta.manual_title.clone(),
+            kind,
+            osc_title: String::new(),
+            cols: 0,
+            rows: 0,
+            pid: 0,
+            alive: false,
+            exit: None,
+            window: win_id,
+        };
+        if let Some(s) = sess.map.get(&id) {
+            info.osc_title = vtask::title(s);
+            info.pid = vtask::child_pid(s);
+            info.exit = s.exit;
+            info.alive = s.exit.is_none();
+            let (cols, rows) = vtask::grid_size(s);
+            info.cols = cols;
+            info.rows = rows;
+        }
+        panes.push(info);
+    }
     Response::List { panes }
 }
 
-/// Pump the session, snapshot the frame and flatten it to text.
+/// Pump the session, read the cached frame (incremental, zero cache destruction)
+/// and flatten the last `lines` rows to text.
 fn capture(sess: &mut vt_pane::Session, lines: u32) -> Response {
     if let Err(e) = vtask::pump(sess) {
         warn!("ipc pump: {e}");
     }
-    match vtask::frame(sess) {
-        Ok(frame) => Response::Capture(CaptureOut {
-            text: frame_text(&frame, lines),
-            cols: frame.cols,
-            rows: frame.rows,
-            cursor_x: frame.cursor.x,
-            cursor_y: frame.cursor.y,
-            cursor_visible: frame.cursor.visible,
-            exit: sess.exit,
-        }),
-        Err(e) => Response::err(format!("capture: {e}")),
-    }
+    let exit = sess.exit;
+    let frame = vtask::frame_cached(sess);
+    Response::Capture(CaptureOut {
+        text: frame_text(frame, lines),
+        cols: frame.cols,
+        rows: frame.rows,
+        cursor_x: frame.cursor.x,
+        cursor_y: frame.cursor.y,
+        cursor_visible: frame.cursor.visible,
+        exit,
+    })
 }
 
 /// Raw or bracketed-paste-aware input injection.
@@ -136,22 +138,51 @@ fn write(sess: &mut vt_pane::Session, text: &str, bracketed: bool) -> Response {
 }
 
 /// Visible screen as text: every row in order, each right-trimmed, keeping
-/// only the last `lines` rows (0 -> empty string). Interior blank lines
-/// survive; only trailing rows are dropped.
+/// only the last `lines` rows (0 -> empty string). Right-trims trailing empty/
+/// blank cells BEFORE copying into a pre-sized byte buffer with single-byte
+/// ASCII fast path.
 pub fn frame_text(frame: &vt_pane::Frame, lines: u32) -> String {
-    if lines == 0 {
+    if lines == 0 || frame.cells.is_empty() {
         return String::new();
     }
-    let rows: Vec<String> = frame
-        .cells
-        .iter()
-        .map(|row| {
-            let line: String = row.iter().map(|c| c.text.as_str()).collect();
-            line.trim_end().to_string()
-        })
-        .collect();
-    let keep = (lines as usize).min(rows.len());
-    rows[rows.len() - keep..].join("\n")
+    let keep = (lines as usize).min(frame.cells.len());
+    let start = frame.cells.len() - keep;
+    let mut out: Vec<u8> = Vec::with_capacity(keep * (usize::from(frame.cols) + 1));
+    for (idx, row) in frame.cells[start..].iter().enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+        }
+        // Skip trailing empty or whitespace-only cells before copying.
+        let mut end = row.len();
+        while end > 0 {
+            let b = row[end - 1].text.as_bytes();
+            if b.is_empty() || (b.len() == 1 && b[0].is_ascii_whitespace()) {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let row_start = out.len();
+        let mut has_non_ascii = false;
+        for c in &row[..end] {
+            let b = c.text.as_bytes();
+            if b.len() == 1 {
+                out.push(b[0]);
+            } else if !b.is_empty() {
+                has_non_ascii = true;
+                out.extend_from_slice(b);
+            }
+        }
+        // Handle rare trailing Unicode whitespace or multi-space grapheme cells.
+        if has_non_ascii || end > 0 && row[end - 1].text.as_bytes().len() > 1 {
+            // SAFETY: only valid UTF-8 slices & ASCII bytes were written.
+            let s = unsafe { std::str::from_utf8_unchecked(&out[row_start..]) };
+            let trimmed_len = s.trim_end().len();
+            out.truncate(row_start + trimmed_len);
+        }
+    }
+    // SAFETY: only valid UTF-8 `CellText` slices and ASCII bytes were written.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Map a selector to a pane id. Ids must exist in `st.panes` (membership in
@@ -201,7 +232,7 @@ mod tests {
 
     fn cell(t: &str) -> CellData {
         CellData {
-            text: t.to_string(),
+            text: t.into(),
             ..Default::default()
         }
     }
@@ -262,7 +293,9 @@ mod tests {
         // the trailing half is an EMPTY spacer (term.rs cell_data emits no
         // grapheme there). Flattening must not grow a phantom space
         // (interior spacer) nor drop the glyph (line-end spacer).
-        let row = |cells: &[&str]| -> Vec<CellData> { cells.iter().map(|t| cell(t)).collect() };
+        let row = |cells: &[&str]| -> vt_pane::term::RowCells {
+            cells.iter().map(|t| cell(t)).collect::<Vec<_>>().into()
+        };
         let mut f = vt_pane::Frame::default();
         f.cells.push(row(&["a", "\u{6c49}", "", "b"])); // a 汉 b
         assert_eq!(frame_text(&f, 5), "a\u{6c49}b");

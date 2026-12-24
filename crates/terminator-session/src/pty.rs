@@ -13,7 +13,9 @@ pub struct Shell {
 }
 
 fn duplicate(fd: c_int) -> io::Result<File> {
-    let copy = unsafe { libc::dup(fd) };
+    // F_DUPFD_CLOEXEC avoids leaking extra open PTY slave descriptors into the
+    // spawned shell and its grandchildren (Command::spawn dups onto 0/1/2).
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
     if copy < 0 {
         return Err(io::Error::last_os_error());
     }

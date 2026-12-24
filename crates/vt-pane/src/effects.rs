@@ -4,8 +4,8 @@
 //! size, color scheme) before drawing anything; without responses they
 //! stall on their loading screen.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 use anyhow::Result;
 use libghostty_vt::style::RgbColor;
@@ -16,8 +16,28 @@ use libghostty_vt::terminal::{
 };
 use libghostty_vt::Terminal;
 
-/// Shared current cell pixel size, kept in sync by `task::resize`.
-pub type CellPx = Arc<Mutex<(u32, u32)>>;
+/// Lock-free packed cell pixel size `(w << 32) | h`, kept in sync by `task::resize`.
+pub type CellPx = Arc<AtomicU64>;
+
+/// Pack `(w, h)` cell pixel dimensions into a single `u64`.
+pub fn pack_cell_px(w: u32, h: u32) -> u64 {
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+/// Unpack `(w, h)` cell pixel dimensions from a packed `u64`.
+pub fn unpack_cell_px(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
+/// Lock-free load of `(w, h)`.
+pub fn load_cell_px(cell_px: &CellPx) -> (u32, u32) {
+    unpack_cell_px(cell_px.load(Ordering::Acquire))
+}
+
+/// Lock-free store of `(w, h)`.
+pub fn store_cell_px(cell_px: &CellPx, w: u32, h: u32) {
+    cell_px.store(pack_cell_px(w, h), Ordering::Release);
+}
 
 /// Shared "desktop notification seen" flag: any OSC 9 / OSC 777 desktop
 /// notification parsed from the PTY stream sets it; the UI drains it once
@@ -61,7 +81,7 @@ pub fn install(
     })?;
 
     term.on_size(move |t| {
-        let (w, h) = *cell_px.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = load_cell_px(&cell_px);
         let (cols, rows) = (t.cols().unwrap_or(80), t.rows().unwrap_or(24));
         Some(SizeReportSize {
             rows,
@@ -100,7 +120,10 @@ pub fn install(
 
 /// Fresh shared cell size for a new session.
 pub fn new_cell_px() -> CellPx {
-    Arc::new(Mutex::new(NOMINAL_CELL_PX))
+    Arc::new(AtomicU64::new(pack_cell_px(
+        NOMINAL_CELL_PX.0,
+        NOMINAL_CELL_PX.1,
+    )))
 }
 
 /// Fresh notice flag for a new session.
@@ -111,6 +134,7 @@ pub fn new_notice() -> NoticeFlag {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn color_scheme_query_tracks_effective_background() {

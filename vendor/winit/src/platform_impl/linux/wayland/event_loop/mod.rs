@@ -303,6 +303,39 @@ impl<T: 'static> EventLoop<T> {
         })
     }
 
+    /// Earliest occlusion timeout among non-occluded windows that currently
+    /// have a pending redraw throttled on `FrameCallbackState::Requested`.
+    /// Used under `ControlFlow::Wait` / `WaitUntil` so an unanswered frame
+    /// callback never starves `WindowEvent::Occluded(true)` indefinitely.
+    fn pending_frame_callback_occlude_deadline(&mut self) -> Option<Instant> {
+        self.with_state(|state| {
+            let mut earliest: Option<Instant> = None;
+            let window_requests = state.window_requests.get_mut();
+            let windows = state.windows.get_mut();
+            for (window_id, req) in window_requests.iter() {
+                if req.closed.load(Ordering::Relaxed)
+                    || !req.redraw_requested.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                let Some(window) = windows.get(window_id) else {
+                    continue;
+                };
+                let window = window.lock().unwrap();
+                if window.is_frame_callback_occluded() {
+                    continue;
+                }
+                if let Some(deadline) = window.frame_callback_occlude_deadline() {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+            earliest
+        })
+    }
+
     pub fn poll_events_with_timeout<F>(&mut self, caller_timeout: Option<Duration>, mut callback: F)
     where
         F: FnMut(Event<T>, &RootActiveEventLoop),
@@ -315,11 +348,16 @@ impl<T: 'static> EventLoop<T> {
                 let control_flow_timeout = if let Some(deadline) = blocked_deadline {
                     Some(deadline.saturating_duration_since(start))
                 } else {
+                    let occlude_deadline = self.pending_frame_callback_occlude_deadline();
                     match self.control_flow() {
-                        ControlFlow::Wait => None,
+                        ControlFlow::Wait => {
+                            occlude_deadline.map(|d| d.saturating_duration_since(start))
+                        },
                         ControlFlow::Poll => Some(Duration::ZERO),
                         ControlFlow::WaitUntil(wait_deadline) => {
-                            Some(wait_deadline.saturating_duration_since(start))
+                            let target =
+                                occlude_deadline.map_or(wait_deadline, |d| wait_deadline.min(d));
+                            Some(target.saturating_duration_since(start))
                         },
                     }
                 };
@@ -565,6 +603,9 @@ impl<T: 'static> EventLoop<T> {
                     // still un-occludes on restore, while delivering RedrawRequested
                     // so eframe runs logic-only passes (IPC/PTY draining, no GPU paint).
                     let redraw_requested = req.take_redraw_requested();
+                    if redraw_requested {
+                        window.note_occluded_redraw(now);
+                    }
                     return (occluded_now, redraw_requested.then_some(WindowEvent::RedrawRequested));
                 }
 

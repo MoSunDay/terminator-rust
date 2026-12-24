@@ -176,7 +176,7 @@ pub fn handle(
     // the latch on the first raw key, whichever it is - a still-live
     // composition's next preedit update simply re-latches.
     #[cfg(target_os = "linux")]
-    if st.win().is_some_and(|w| w.ui.ime.is_some()) {
+    if !crate::input::ime::is_wayland() && st.win().is_some_and(|w| w.ui.ime.is_some()) {
         let raw_key = ctx.input(|i| {
             i.events
                 .iter()
@@ -215,20 +215,33 @@ pub fn handle(
     ctx.input(|i| events.extend_from_slice(&i.events));
     // advance over ModifiersChanged marks; see the seeding note above
     let mut mods_at = mods_at_start;
-    let alt_chars = alt_keyed_chars(&events);
-    let tab = st
-        .win()
-        .map(|w| w.tree.active_tab.min(w.tree.tabs.len().saturating_sub(1)))
-        .unwrap_or(0);
-    let focused = st
-        .win()
-        .and_then(|w| w.tree.tabs.get(tab))
-        .map(|t| t.focused);
+    let mut alt_chars = alt_keyed_chars(&events);
+    // Detect AltGr / Level3 composed characters: when an Alt-modified Key press
+    // is paired with a Text event whose character differs from the bare ASCII
+    // key_char (e.g. AltGr+Q -> '@' or AltGr+E -> '€'), let Event::Text deliver
+    // the composed symbol instead of also encoding an ESC-prefixed Alt+key.
+    let altgr_text_present = events.iter().any(|ev| {
+        matches!(ev, Event::Text(t) if !t.is_empty() && !t.chars().next().is_some_and(|c| alt_chars.contains(&c.to_ascii_lowercase())))
+    });
+    let win_id = st.win().map(|w| w.id);
     for ev in events.drain(..) {
+        // A shortcut earlier in this batch may have closed/removed this
+        // secondary window: stop immediately (still returning EVENTS below).
+        if st.win().map(|w| w.id) != win_id {
+            break;
+        }
         if let Event::ModifiersChanged(m) = ev {
             mods_at = m;
             continue;
         }
+        // Re-read the focused pane dynamically per event: an earlier shortcut
+        // in the same frame batch (NewTab, Split*, CycleFocus, Prev/NextTab,
+        // ClosePane) moves focus, so follow-up text/keys must target the NEW
+        // focused pane rather than the stale pre-batch one.
+        let focused = st.win().and_then(|w| {
+            let tab = w.tree.active_tab.min(w.tree.tabs.len().saturating_sub(1));
+            w.tree.tabs.get(tab).map(|t| t.focused)
+        });
         match ev {
             Event::Paste(text) => {
                 // Bare Ctrl+V is quoted-insert in the child, not a paste
@@ -273,13 +286,19 @@ pub fn handle(
                 }
             }
             Event::Text(t) => {
-                // Alt+letter also emits a Text event on X11; the encoded Key
-                // event already carried the combo, so drop the raw char.
-                if t.chars()
-                    .next()
-                    .is_some_and(|c| alt_chars.contains(&c.to_ascii_lowercase()))
-                {
-                    continue;
+                // Alt+letter also emits a Text event on X11; consume at most
+                // ONE matching entry per Alt-key press so a subsequent plain
+                // key in the same frame is never swallowed.
+                if t.chars().count() == 1 {
+                    if let Some(c) = t.chars().next() {
+                        if let Some(pos) = alt_chars
+                            .iter()
+                            .position(|&ac| ac == c.to_ascii_lowercase())
+                        {
+                            alt_chars.remove(pos);
+                            continue;
+                        }
+                    }
                 }
                 if let Some(p) = focused {
                     if let Some(s) = sess.map.get_mut(&p) {
@@ -347,6 +366,17 @@ pub fn handle(
                 }
                 if !is_command_key(&modifiers) && produces_text(key) {
                     continue; // the matching Event::Text carries the character
+                }
+                // AltGr composed symbol (Alt without Ctrl/Cmd, accompanied by a
+                // non-matching Event::Text such as '@' or '€'): let Event::Text
+                // emit the symbol without also emitting ESC+<key>.
+                if modifiers.alt
+                    && !modifiers.ctrl
+                    && !modifiers.mac_cmd
+                    && produces_text(key)
+                    && altgr_text_present
+                {
+                    continue;
                 }
                 let Some(gk) = ghostty_key(key) else { continue };
                 let mods = ghostty_mods(&modifiers);
@@ -707,5 +737,43 @@ mod tests {
             &mut ui,
         );
         assert_eq!(st.windows[0].ui.ime, None, "commit must clear preedit");
+    }
+
+    #[test]
+    fn altgr_composed_text_reaches_pty_without_alt_escape() {
+        let Some((mut st, mut sess, mut ui)) = harness() else {
+            return;
+        };
+        let ctx = Context::default();
+        {
+            let Some(s) = sess.map.get_mut(&1) else {
+                return;
+            };
+            assert!(wait_grid(s, "READY"), "session did not start echoing");
+        }
+        // AltGr+Q on German layout emits Key(Q, ALT) + Text("@") in the same batch.
+        let input = RawInput {
+            events: vec![
+                Event::ModifiersChanged(Modifiers::ALT),
+                Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                },
+                Event::Text("@".to_string()),
+            ],
+            ..Default::default()
+        };
+        ctx.begin_pass(input);
+        let mut dirty = false;
+        handle(&ctx, &mut st, &mut sess, &mut ui, &mut dirty);
+        ctx.end_pass().textures_delta.clear();
+        let Some(s) = sess.map.get_mut(&1) else {
+            return;
+        };
+        assert!(wait_grid(s, "@"), "AltGr '@' must reach pty");
+        assert!(!grid_text(s).contains("^[q"), "must not also send ESC+q");
     }
 }

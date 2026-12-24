@@ -139,10 +139,15 @@ pub fn recv_with_fds(
         msg.msg_control = control.0.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = space as _;
     }
+    #[cfg(target_os = "linux")]
+    let recv_flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let recv_flags = 0;
     let n = loop {
-        // SAFETY: plain recvmsg into our buffers; flags are 0 (no
-        // MSG_ extras) so behavior matches a blocking read(2).
-        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+        // SAFETY: plain recvmsg into our buffers; MSG_CMSG_CLOEXEC on Linux
+        // atomically sets FD_CLOEXEC on every received SCM_RIGHTS fd so newly
+        // forked pane shells never inherit migrated PTY master descriptors.
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, recv_flags) };
         if n >= 0 {
             break n;
         }
@@ -165,7 +170,16 @@ pub fn recv_with_fds(
                     // The kernel aligns cmsg payload to the cmsghdr, which
                     // is at least c_int-aligned on every supported target.
                     let ints = std::slice::from_raw_parts(data.cast::<libc::c_int>(), count);
-                    fds.extend(ints.iter().map(|&raw| OwnedFd::from_raw_fd(raw)));
+                    for &raw in ints {
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let flags = libc::fcntl(raw, libc::F_GETFD);
+                            if flags >= 0 {
+                                let _ = libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                            }
+                        }
+                        fds.push(OwnedFd::from_raw_fd(raw));
+                    }
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -252,5 +266,23 @@ mod tests {
         drop(seed);
         let err = send_with_fds(&a, b"x", &many).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    #[test]
+    fn received_fds_have_cloexec_set() {
+        let (a, b) = UnixStream::pair().unwrap();
+        send_with_fds(&a, b"hi", &two_fds()).unwrap();
+        let mut buf = [0u8; 16];
+        let (_n, fds) = recv_with_fds(&b, &mut buf, MAX_FDS).unwrap();
+        assert_eq!(fds.len(), 2);
+        for fd in &fds {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0, "F_GETFD failed");
+            assert_ne!(
+                flags & libc::FD_CLOEXEC,
+                0,
+                "SCM_RIGHTS descriptor must carry FD_CLOEXEC"
+            );
+        }
     }
 }

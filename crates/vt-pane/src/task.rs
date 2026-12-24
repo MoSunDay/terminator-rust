@@ -1,13 +1,14 @@
 //! Session wiring: pty reader thread, terminal state, key encoding.
 
 use std::io;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+mod pty_io;
+pub(crate) mod scroll_cache;
 mod stop_pipe;
 
 use anyhow::{bail, Context, Result};
@@ -96,23 +97,26 @@ impl SessionOpts {
 }
 
 /// One terminal pane: pty + terminal + render helpers.
-///
-/// The reader thread owns nothing but a pty fd clone; all state lives here
-/// and is only touched from the UI thread. The reader thread is the sole
-/// closer of the master fd and publishes that fact via `closed` before
-/// closing, so late writers (the pty-write effect, `write`) can bail out
-/// instead of touching a reused fd number.
 pub struct Session {
     handle: PtyHandle,
-    events: Receiver<PtyEvent>,
-    /// Set by `terminate`/`stop_reader`; paired with `stop_wake` so the
-    /// reader sleeps indefinitely in `poll(2)` when idle and exits immediately.
+    /// Shared PTY master ownership: cleared by the reader thread on exit so
+    /// the fd closes promptly without ever racing an in-flight writer/ioctl.
+    master: pty_io::MasterSlot,
+    pipe: pty_io::ReadPipe,
+    out_queue: pty_io::OutQueue,
+    pump_buf: Vec<u8>,
+    key_buf: Vec<u8>,
+    wake: Option<Wake>,
     stop: Arc<AtomicBool>,
-    /// Write end of the reader's self-pipe (closing on Drop also wakes it).
-    stop_wake: Option<OwnedFd>,
-    /// Set by the reader thread right before it closes the master fd;
-    /// guards the UI-thread write path against the reused fd number.
+    stop_wake: Option<Arc<OwnedFd>>,
     closed: Arc<AtomicBool>,
+    closed_sig: pty_io::ClosedSignal,
+    /// True once `reader_loop` has already reaped `handle.child_pid`, preventing
+    /// `terminate()` from signalling a recycled PID.
+    reaped: Arc<AtomicBool>,
+    /// True when the child was adopted from another process (`waitpid` returns
+    /// `ECHILD`, so the watchdog probes liveness via `kill(pid, 0)`).
+    adopted: bool,
     pub term: Terminal<'static, 'static>,
     render_state: RenderState<'static>,
     row_it: RowIterator<'static>,
@@ -172,6 +176,8 @@ pub struct Session {
     notice: NoticeFlag,
     pub clipboard: crate::clipboard::PendingCopy,
     pub copy_transport: Arc<std::sync::atomic::AtomicU8>,
+    /// Bounded direct-mapped scrollback row cache (see `scroll_cache`).
+    pub(crate) scroll_cache: scroll_cache::ScrollCache,
     /// Mouse encoder + selection gesture objects (see `mouse`).
     pub(crate) pointer: crate::mouse::PointerState,
 }
@@ -183,27 +189,26 @@ pub fn spawn_session(opts: &SessionOpts) -> Result<Session> {
     }
     let argv: Vec<&str> = opts.argv.iter().map(String::as_str).collect();
     let handle = pty::open_pty(opts.cols, opts.rows, &argv, &opts.env).context("spawning pty")?;
-
-    // The fork already happened: until the reader thread exists nobody
-    // owns or closes the master fd, so EVERY failure below is cleaned up
-    // at this single call site (kill child + close master). See
-    // `assemble`: it spawns the reader thread LAST, so an Err from
-    // it always means "no reader thread owns the fd yet".
-    match build_session(opts, handle) {
+    // SAFETY: `open_pty` just returned a fresh, unowned master descriptor.
+    let master_fd = unsafe { OwnedFd::from_raw_fd(handle.master_fd) };
+    let child_pid = handle.child_pid;
+    match build_session(opts, handle, master_fd, false) {
         Ok(sess) => Ok(sess),
         Err(e) => {
-            kill_pty_child(handle.child_pid, handle.master_fd);
+            kill_pty_child(child_pid);
             Err(e)
         }
     }
 }
 
-/// Everything after a successful `pty::open_pty`: terminal setup, the
-/// fallible constructors, and finally the reader thread. All `?` returns
-/// here happen while the caller still owns the master fd.
-fn build_session(opts: &SessionOpts, handle: PtyHandle) -> Result<Session> {
+fn build_session(
+    opts: &SessionOpts,
+    handle: PtyHandle,
+    master_fd: OwnedFd,
+    adopted: bool,
+) -> Result<Session> {
     let term = fresh_terminal(opts)?;
-    assemble(term, opts, handle)
+    assemble(term, opts, handle, master_fd, adopted)
 }
 
 /// Cap on retained VT continuation bytes: the replay-safe suffix of an
@@ -230,30 +235,31 @@ fn configure_terminal(term: &mut Terminal<'static, 'static>, opts: &SessionOpts)
     Ok(())
 }
 
-/// Wire a fully-configured terminal and pty handle into a `Session`,
-/// spawning the reader thread last. Every `?` return here happens while
-/// the caller still owns the master fd (a spawn failure means no reader
-/// thread ever owned it).
 fn assemble(
     term: Terminal<'static, 'static>,
     opts: &SessionOpts,
     handle: PtyHandle,
+    master_fd: OwnedFd,
+    adopted: bool,
 ) -> Result<Session> {
     let mut term = term;
-
-    // Closed-guard: the reader thread is the sole closer of the master fd.
-    // It flips `closed` before closing, so query-response writes (issued
-    // synchronously from vt_write effects) skip the fd instead of racing
-    // with a possible fd-number reuse by a newer pane's pty.
+    pty_io::set_nonblocking(master_fd.as_raw_fd());
     let closed = Arc::new(AtomicBool::new(false));
-    let write_fd = handle.master_fd;
-    let write_closed = Arc::clone(&closed);
-    // Both captures are Copy/Arc, so 'static holds.
+    let closed_sig = pty_io::new_closed_signal();
+    let reaped = Arc::new(AtomicBool::new(false));
+    let master_arc = Arc::new(master_fd);
+    let master: pty_io::MasterSlot = Arc::new(Mutex::new(Some(Arc::clone(&master_arc))));
+    let pipe = pty_io::new_read_pipe();
+    let out_queue = pty_io::new_write_queue();
+    let (stop_rx, stop_wake) = match stop_pipe::open() {
+        Some((rx, tx)) => (Some(rx), Some(Arc::new(tx))),
+        None => (None, None),
+    };
+    let write_master = Arc::clone(&master);
+    let write_queue = Arc::clone(&out_queue);
+    let write_wake = stop_wake.clone();
     term.on_pty_write(move |_t, data| {
-        if write_closed.load(Ordering::Acquire) {
-            return; // fd already closed by the reader thread
-        }
-        let _ = pty::pty_write(write_fd, data);
+        let _ = pty_io::enqueue_write(&write_master, &write_queue, write_wake.as_deref(), data);
     })?;
     let cell_px = effects::new_cell_px();
     let notice = effects::new_notice();
@@ -266,8 +272,6 @@ fn assemble(
         Arc::clone(&notice),
         Arc::clone(&copy_transport),
     )?;
-    // Build every fallible field before the reader thread exists; the
-    // struct literal below is infallible.
     let render_state = RenderState::new()?;
     let row_it = RowIterator::new()?;
     let cell_it = CellIterator::new()?;
@@ -275,28 +279,50 @@ fn assemble(
     let key_event = KeyEvent::new()?;
     let pointer = crate::mouse::new_pointer_state().context("pointer state")?;
 
-    let (tx, rx) = channel::<PtyEvent>();
-    let read_fd = handle.master_fd;
     let pid = handle.child_pid;
     let wake = opts.wake.clone();
+    let reader_wake = wake.clone();
     let stop = Arc::new(AtomicBool::new(false));
-    let (stop_rx, stop_wake) = match stop_pipe::open() {
-        Some((rx, tx)) => (Some(rx), Some(tx)),
-        None => (None, None),
-    };
     let stop_reader = Arc::clone(&stop);
     let closed_reader = Arc::clone(&closed);
+    let closed_sig_reader = Arc::clone(&closed_sig);
+    let reaped_reader = Arc::clone(&reaped);
+    let reader_master = Arc::clone(&master);
+    let reader_pipe = Arc::clone(&pipe);
+    let reader_queue = Arc::clone(&out_queue);
     thread::Builder::new()
         .name("pty-reader".to_string())
-        .spawn(move || reader_loop(read_fd, pid, stop_reader, stop_rx, closed_reader, tx, wake))
+        .spawn(move || {
+            pty_io::reader_loop(
+                master_arc,
+                reader_master,
+                pid,
+                stop_reader,
+                stop_rx,
+                closed_reader,
+                closed_sig_reader,
+                reaped_reader,
+                reader_pipe,
+                reader_queue,
+                reader_wake,
+            )
+        })
         .context("spawning reader thread")?;
 
     Ok(Session {
         handle,
-        events: rx,
+        master,
+        pipe,
+        out_queue,
+        pump_buf: Vec::new(),
+        key_buf: Vec::with_capacity(32),
+        wake,
         stop,
         stop_wake,
         closed,
+        closed_sig,
+        reaped,
+        adopted,
         term,
         render_state,
         row_it,
@@ -318,141 +344,66 @@ fn assemble(
         notice,
         clipboard,
         copy_transport,
+        scroll_cache: scroll_cache::ScrollCache::default(),
         pointer,
     })
 }
 
-/// Kill the just-forked child and close the master fd: no reader thread
-/// will own or close the fd on this path, so clean up both ourselves.
-/// Reaps so a retried spawn (app `ensure_sessions`) leaves no zombie.
-fn kill_pty_child(pid: i32, master: RawFd) {
-    signal_group(pid, libc::SIGKILL);
-    // SAFETY: plain C close.
-    unsafe {
-        libc::close(master);
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.pipe.lock().unwrap_or_else(|e| e.into_inner()).dropped = true;
+        stop_pipe::signal(self.stop_wake.as_deref());
     }
+}
+
+fn wake_reader_stop(_pipe: &pty_io::ReadPipe, stop: &AtomicBool, wake: Option<&OwnedFd>) {
+    stop.store(true, Ordering::Relaxed);
+    stop_pipe::signal(wake);
+}
+
+fn kill_pty_child(pid: i32) {
+    signal_group(pid, libc::SIGKILL);
     let _ = pty::pty_wait(pid, false);
 }
 
-/// Reap the child for the reader's exit event - without ever letting a
-/// non-positive pid reach waitpid: waitpid(0)/waitpid(-1) would block on /
-/// reap UNRELATED children of this process, so an unknown or invalid pid
-/// maps straight to a failure status instead.
-fn reap_exit_status(pid: i32, on_error: i32) -> i32 {
-    if pid <= 0 {
-        return -1;
-    }
-    pty::pty_wait(pid, false).ok().flatten().unwrap_or(on_error)
-}
-
-/// Reader loop for the pty master; runs on its own thread.
-///
-/// Polls with a bounded timeout so a `terminate` request (stop flag) is
-/// noticed within 200ms; a blocking read could never be woken. This thread
-/// is the sole closer of the master fd: it stores into `closed` (Release)
-/// immediately before the close so the pty-write guard sees it before the
-/// fd number can be handed out again.
-fn reader_loop(
-    fd: i32,
-    pid: i32,
-    stop: Arc<AtomicBool>,
-    stop_rx: Option<OwnedFd>,
-    closed: Arc<AtomicBool>,
-    tx: std::sync::mpsc::Sender<PtyEvent>,
-    wake: Option<Wake>,
-) {
-    // Wake the UI side (coalesced by the callback itself) whenever an
-    // event actually crossed, so a reactive loop needs no polling tick.
-    let woke = |wake: &Option<Wake>| {
-        if let Some(w) = wake.as_ref() {
-            w();
-        }
-    };
-    let mut buf = [0u8; 8192];
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break; // terminated from the UI side: no exit event needed
-        }
-        match stop_pipe::poll_master(fd, stop_rx.as_ref()) {
-            stop_pipe::PollStatus::Ready => {}
-            stop_pipe::PollStatus::Interrupted => continue,
-            stop_pipe::PollStatus::StopOrTimeout => {
-                if stop_rx.is_some() || stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                continue;
-            }
-            stop_pipe::PollStatus::Error => {
-                let _ = tx.send(PtyEvent::Exit(-1));
-                woke(&wake);
-                break;
-            }
-        }
-        // SAFETY: plain C read on an int fd.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            if tx
-                .send(PtyEvent::Output(buf[..n as usize].to_vec()))
-                .is_err()
-            {
-                break; // receiver dropped: session is gone
-            }
-            woke(&wake);
-            continue;
-        }
-        if n == 0 || io::Error::last_os_error().raw_os_error().unwrap_or(0) == libc::EIO {
-            // EOF or EIO: child side closed.
-            let status = reap_exit_status(pid, 0);
-            let _ = tx.send(PtyEvent::Exit(status));
-            woke(&wake);
-            break;
-        }
-        if io::Error::last_os_error().raw_os_error().unwrap_or(0) == libc::EINTR {
-            continue;
-        }
-        let status = reap_exit_status(pid, -1);
-        let _ = tx.send(PtyEvent::Exit(status));
-        woke(&wake);
-        break;
-    }
-    // Publish the close BEFORE dropping the fd, so guarded writers bail
-    // out instead of racing a possible fd-number reuse.
-    closed.store(true, Ordering::Release);
-    // SAFETY: plain C close; this thread is the fd's last owner.
-    unsafe { libc::close(fd) };
-}
-
-/// Ask a session's child to die and unwind its reader thread.
-///
-/// SIGHUPs the child's whole process group (the child is a session leader
-/// from `setsid`, so the group covers the shell and its jobs), flags the
-/// reader for shutdown — it closes the master fd itself within its poll
-/// timeout — and escalates to SIGKILL after one second if the group has
-/// not exited by then. Safe to call on already-dead sessions.
 pub fn terminate(sess: &mut Session) {
-    sess.stop.store(true, Ordering::Relaxed);
-    stop_pipe::signal(sess.stop_wake.as_ref());
-    let pid = sess.handle.child_pid;
-    if pid <= 0 {
+    wake_reader_stop(&sess.pipe, &sess.stop, sess.stop_wake.as_deref());
+    let pid = std::mem::replace(&mut sess.handle.child_pid, 0);
+    if pid <= 0 || sess.reaped.load(Ordering::Acquire) {
         return;
     }
+    let adopted = sess.adopted;
+    let reaped = Arc::clone(&sess.reaped);
     signal_group(pid, libc::SIGHUP);
-    // Watchdog for SIGHUP-resistant children; reaps the child either way.
     let spawned = thread::Builder::new()
         .name("pty-kill".to_string())
         .spawn(move || {
             for _ in 0..50 {
                 thread::sleep(Duration::from_millis(20));
-                if matches!(pty::pty_wait(pid, true), Ok(Some(_))) {
+                if reaped.load(Ordering::Acquire) {
+                    return;
+                }
+                if adopted {
+                    if !pty::pid_alive(pid) {
+                        return;
+                    }
+                } else if matches!(pty::pty_wait(pid, true), Ok(Some(_))) {
+                    reaped.store(true, Ordering::Release);
                     return;
                 }
             }
+            if reaped.load(Ordering::Acquire) {
+                return;
+            }
             signal_group(pid, libc::SIGKILL);
-            let _ = pty::pty_wait(pid, false);
+            if !adopted {
+                let _ = pty::pty_wait(pid, false);
+                reaped.store(true, Ordering::Release);
+            }
         })
         .is_ok();
     if !spawned {
-        // No watchdog possible: escalate right away instead.
         signal_group(pid, libc::SIGKILL);
     }
 }
@@ -471,8 +422,7 @@ fn signal_group(pid: i32, sig: i32) {
 /// Does NOT signal or close the child; the master fd stays open until the
 /// reader thread closes it (it remains the sole closer).
 pub fn stop_reader(sess: &Session) {
-    sess.stop.store(true, Ordering::Relaxed);
-    stop_pipe::signal(sess.stop_wake.as_ref());
+    wake_reader_stop(&sess.pipe, &sess.stop, sess.stop_wake.as_deref());
 }
 
 /// True once the reader thread has closed the master fd (its `closed` flag).
@@ -480,24 +430,41 @@ pub fn reader_done(sess: &Session) -> bool {
     sess.closed.load(Ordering::Acquire)
 }
 
+/// Block up to `timeout` on a Condvar until the reader thread has closed the
+/// master fd (microsecond wakeup instead of sleep polling).
+pub fn wait_reader_done(sess: &Session, timeout: Duration) -> bool {
+    pty_io::wait_closed(&sess.closed_sig, timeout)
+}
+
 /// Duplicate the pty master fd (F_DUPFD_CLOEXEC). The dup is independent of
 /// the reader thread's close.
 pub fn dup_master(sess: &Session) -> io::Result<std::os::fd::OwnedFd> {
-    // Same guard as `write`: once the reader has closed the master, the fd
-    // number may already belong to another pane's pty.
-    if reader_done(sess) {
+    let Some(fd) = pty_io::clone_master(&sess.master) else {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
             "master fd already closed by the reader thread",
         ));
-    }
-    pty::dup_fd(sess.handle.master_fd)
+    };
+    pty::dup_fd(fd.as_raw_fd())
 }
 
 /// Encode the full terminal state (screen + scrollback + VT parser state).
 /// Call AFTER stop_reader + a final pump. Returns Ok(None) when the engine
 /// cannot encode (caller falls back to a fresh terminal).
 pub fn snapshot(sess: &mut Session) -> Result<Option<Vec<u8>>> {
+    // Drain any buffered PTY output exceeding one frame's PUMP_BUDGET before
+    // encoding so migration snapshots never truncate >1 MiB bursts.
+    let exit = pty_io::drain_pipe_all(&sess.pipe, &mut sess.pump_buf, sess.stop_wake.as_deref());
+    if !sess.pump_buf.is_empty() {
+        sess.term.vt_write(&sess.pump_buf);
+        sess.pump_buf.clear();
+        invalidate_frame_rows(sess);
+    }
+    if let Some(status) = exit {
+        if sess.exit.is_none() {
+            sess.exit = Some(status);
+        }
+    }
     // Input must already be quiesced (the caller's stop_reader + pump
     // contract): encoding walks the whole scrollback and reads the
     // continuation tracked since `configure_terminal` enabled it.
@@ -521,20 +488,12 @@ pub fn adopt_session(
     snap: Option<&[u8]>,
     opts: &SessionOpts,
 ) -> Result<Session> {
-    let master = handle.master_fd;
+    // Take ownership immediately so any early error (incl. restore_terminal)
+    // closes the descriptor cleanly without leaking it.
+    // SAFETY: caller transfers ownership of an open master descriptor.
+    let master_fd = unsafe { OwnedFd::from_raw_fd(handle.master_fd) };
     let term = restore_terminal(snap, opts)?;
-    match assemble(term, opts, handle) {
-        Ok(sess) => Ok(sess),
-        Err(e) => {
-            // No reader thread owns the fd on this path (`assemble` spawns
-            // it last; a spawn failure means there is no owner), so close it
-            // ourselves. The child is deliberately NOT signalled: it may be
-            // a foreign process the caller wants left running.
-            // SAFETY: plain C close.
-            unsafe { libc::close(master) };
-            Err(e)
-        }
-    }
+    assemble(term, opts, handle, master_fd, true)
 }
 
 /// The terminal an adopted session starts from: the decoded snapshot when
@@ -564,33 +523,33 @@ fn restore_terminal(snap: Option<&[u8]>, opts: &SessionOpts) -> Result<Terminal<
 
 /// Drain pty events into the terminal. Call once per UI frame.
 pub fn pump(sess: &mut Session) -> Result<()> {
+    // Once exit was already observed (only returned after the read pipe
+    // drained empty) AND the reader thread has closed, no further bytes can
+    // ever arrive — skip locking `sess.pipe`.
+    if sess.exit.is_some() && sess.closed.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut touched = false;
-    loop {
-        match sess.events.try_recv() {
-            Ok(PtyEvent::Output(data)) => {
-                sess.term.vt_write(&data);
-                touched = true;
-            }
-            Ok(PtyEvent::Exit(status)) => {
-                if sess.exit.is_none() {
-                    log::debug!("pty exit: {status}");
-                }
-                sess.exit = Some(status);
-                touched = true;
-            }
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => {
-                if sess.exit.is_none() {
-                    sess.exit = Some(0);
-                }
-                break;
-            }
+    let (exit, has_more) =
+        pty_io::drain_pipe(&sess.pipe, &mut sess.pump_buf, sess.stop_wake.as_deref());
+    if !sess.pump_buf.is_empty() {
+        sess.term.vt_write(&sess.pump_buf);
+        sess.pump_buf.clear();
+        touched = true;
+    }
+    if let Some(status) = exit {
+        if sess.exit.is_none() {
+            log::debug!("pty exit: {status}");
+            sess.exit = Some(status);
+            touched = true;
+        }
+    }
+    if has_more {
+        if let Some(w) = sess.wake.as_ref() {
+            w();
         }
     }
     if touched {
-        // Output only: the engine's dirty-row tracking covers exactly what
-        // a single line of output can change, so the next rebuild patches
-        // a handful of rows instead of re-reading the whole grid.
         invalidate_frame_rows(sess);
     }
     Ok(())
@@ -615,16 +574,19 @@ pub fn take_notice(sess: &mut Session) -> bool {
 /// common `ctl` probe on an idle pane).
 pub fn frame(sess: &mut Session) -> Result<Frame> {
     let pending = !matches!(sess.render_state.update(&sess.term)?.dirty()?, Dirty::Clean);
-    let frame = snapshot_frame(
+    if pending {
+        // Invalidate BEFORE rebuilding so an error during snapshot_frame can
+        // never leave sess.cache marked valid after dirty layers were consumed.
+        invalidate_frame(sess);
+    } else if sess.cache_valid {
+        return Ok(sess.cache.clone());
+    }
+    snapshot_frame(
         &mut sess.term,
         &mut sess.render_state,
         &mut sess.row_it,
         &mut sess.cell_it,
-    )?;
-    if pending {
-        invalidate_frame(sess);
-    }
-    Ok(frame)
+    )
 }
 
 mod cache_policy;
@@ -632,9 +594,17 @@ mod cache_policy;
 // Test-only re-export (tests/snapshot_policy banks failures directly).
 #[allow(unused_imports)]
 pub(crate) use cache_policy::bank_snapshot;
+pub(crate) use cache_policy::invalidate_frame_scroll_at;
 pub use cache_policy::{
     frame_cached, frame_gen, invalidate_frame, invalidate_frame_rows, invalidate_frame_rows_span,
+    invalidate_frame_scroll,
 };
+
+/// Live grid dimensions `(cols, rows)` directly from the terminal without
+/// triggering a snapshot or invalidating any caches.
+pub fn grid_size(sess: &Session) -> (u16, u16) {
+    (sess.term.cols().unwrap_or(0), sess.term.rows().unwrap_or(0))
+}
 
 /// Resize terminal + pty window. `cell_{w,h}_px` are font cell metrics.
 pub fn resize(
@@ -648,17 +618,17 @@ pub fn resize(
         return Ok(());
     }
     sess.term.resize(cols, rows, cell_w_px, cell_h_px)?;
-    // A resize reshapes the grid and can reflow every row: never trust the
-    // row-wise patch path for it.
     invalidate_frame(sess);
-    // Keep the size-query effect answering with live geometry.
-    *sess.cell_px.lock().unwrap_or_else(|e| e.into_inner()) = (cell_w_px, cell_h_px);
-    pty::pty_resize(sess.handle.master_fd, cols, rows)
+    effects::store_cell_px(&sess.cell_px, cell_w_px, cell_h_px);
+    let Some(fd) = pty_io::clone_master(&sess.master) else {
+        return Ok(());
+    };
+    pty::pty_resize(fd.as_raw_fd(), cols, rows)
 }
 
 /// Current cell pixel metrics (mouse/selection geometry).
 pub fn cell_px(sess: &Session) -> (u32, u32) {
-    *sess.cell_px.lock().unwrap_or_else(|e| e.into_inner())
+    effects::load_cell_px(&sess.cell_px)
 }
 
 /// Pid of the session's child (0 when unknown).
@@ -666,16 +636,14 @@ pub fn child_pid(sess: &Session) -> i32 {
     sess.handle.child_pid
 }
 
-/// Write raw bytes to the pty.
-///
-/// A no-op Ok once the reader thread has closed the master fd (the fd
-/// number may have been reused by another pane's pty by then).
-/// `send_key`/`paste` route through here, so they are covered too.
+/// Write raw bytes to the pty without blocking the UI thread.
 pub fn write(sess: &Session, data: &[u8]) -> Result<()> {
-    if sess.closed.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    pty::pty_write(sess.handle.master_fd, data)
+    pty_io::enqueue_write(
+        &sess.master,
+        &sess.out_queue,
+        sess.stop_wake.as_deref(),
+        data,
+    )
 }
 
 /// Current OSC 0/2 title ("" when unset).
@@ -741,7 +709,9 @@ where
     // flag state (what the child pushed and can query or pop) is never
     // touched, and the per-key refresh above restores the child's flags
     // on the very next key.
-    if sess.key_event.mods() == Mods::CTRL
+    let primary_mods = sess.key_event.mods() & (Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::SUPER);
+    if sess.key_event.action() != Action::Release
+        && primary_mods == Mods::CTRL
         && is_letter_key(sess.key_event.key())
         && sess
             .term
@@ -751,20 +721,51 @@ where
         sess.key_encoder
             .set_kitty_flags(libghostty_vt::key::KittyKeyFlags::empty());
     }
-    let mut out = Vec::with_capacity(32);
-    sess.key_encoder.encode_to_vec(&sess.key_event, &mut out)?;
-    if !out.is_empty() {
-        write(sess, &out)?;
+    sess.key_buf.clear();
+    sess.key_encoder
+        .encode_to_vec(&sess.key_event, &mut sess.key_buf)?;
+    if !sess.key_buf.is_empty() {
+        pty_io::enqueue_write(
+            &sess.master,
+            &sess.out_queue,
+            sess.stop_wake.as_deref(),
+            &sess.key_buf,
+        )?;
     }
+    Ok(())
+}
+
+/// Encode one key event into `out` (reusable helper for batched writes like
+/// wheel arrows).
+pub(crate) fn encode_key_into<F>(sess: &mut Session, configure: F, out: &mut Vec<u8>) -> Result<()>
+where
+    F: FnOnce(&mut KeyEvent),
+{
+    sess.key_event.set_action(Action::Press);
+    sess.key_event
+        .set_key(libghostty_vt::key::Key::Unidentified);
+    sess.key_event.set_mods(Mods::empty());
+    sess.key_event.set_utf8::<&str>(None);
+    configure(&mut sess.key_event);
+    sess.key_encoder.set_options_from_terminal(&sess.term);
+    out.clear();
+    sess.key_encoder.encode_to_vec(&sess.key_event, out)?;
     Ok(())
 }
 
 /// Paste text safely (bracketed paste when the terminal asked for it).
 pub fn paste(sess: &mut Session, text: &str) -> Result<()> {
+    if text.len() > pty_io::MAX_WRITE_QUEUE {
+        bail!(
+            "paste payload too large ({} bytes > {} limit)",
+            text.len(),
+            pty_io::MAX_WRITE_QUEUE
+        );
+    }
     let bracketed = sess.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
     // paste::encode consumes `data` in place, so each attempt starts fresh.
-    let mut capacity = text.len() + 32;
-    loop {
+    let mut capacity = text.len().saturating_add(32);
+    for _ in 0..2 {
         let mut data = text.as_bytes().to_vec();
         let mut buf = vec![0u8; capacity];
         match libghostty_vt::paste::encode(&mut data, bracketed, &mut buf) {
@@ -773,10 +774,16 @@ pub fn paste(sess: &mut Session, text: &str) -> Result<()> {
                 return write(sess, &buf);
             }
             Err(libghostty_vt::Error::OutOfSpace { required }) => {
-                capacity = required + 32;
-                continue;
+                if required > pty_io::MAX_WRITE_QUEUE {
+                    bail!(
+                        "encoded paste too large ({required} bytes > {} limit)",
+                        pty_io::MAX_WRITE_QUEUE
+                    );
+                }
+                capacity = required.saturating_add(32);
             }
             Err(e) => return Err(e).context("paste encode"),
         }
     }
+    bail!("paste encode exceeded retry budget")
 }

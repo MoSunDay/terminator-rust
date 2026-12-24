@@ -2,7 +2,7 @@
 //! and the screen region that zone occupies.
 
 use crate::rect::{split_rect, Axis, Rect};
-use crate::tree::{MAX_RATIO, MIN_RATIO};
+use crate::tree::clamp_ratio;
 
 /// Side of a target pane that a dragged pane would land on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,12 +49,29 @@ pub fn zone_for(rect: &Rect, x: f32, y: f32) -> DropZone {
 /// share of `rect` at split `ratio` (clamped to `MIN_RATIO..=MAX_RATIO`),
 /// the whole rect for [`DropZone::Center`].
 pub fn zone_rect(rect: &Rect, zone: DropZone, ratio: f32) -> Rect {
-    let ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+    let ratio = clamp_ratio(ratio);
     match zone {
         DropZone::Center => *rect,
         DropZone::Left => split_rect(*rect, Axis::Vertical, ratio).0,
         DropZone::Right => split_rect(*rect, Axis::Vertical, ratio).1,
         DropZone::Top => split_rect(*rect, Axis::Horizontal, ratio).0,
         DropZone::Bottom => split_rect(*rect, Axis::Horizontal, ratio).1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zone_rect_normalizes_nan_ratio() {
+        let r = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 80.0,
+        };
+        let left = zone_rect(&r, DropZone::Left, f32::NAN);
+        assert!(left.w.is_finite() && (left.w - 50.0).abs() < 1e-4);
     }
 }

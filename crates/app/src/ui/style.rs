@@ -20,11 +20,11 @@ pub fn sync(ctx: &Context, theme_name: &str, font_size: f32, uist: &mut UiState)
     uist.styled_font = font_size;
     let s = crate::ui::chrome::scale(font_size);
     let pal = palette_of(theme_name);
-    let chrome = colors::to_c32(colors::chrome_bg(&pal));
-    let hover = colors::to_c32(colors::chrome_hover(&pal));
+    let chrome = colors::to_c32(colors::chrome_bg(pal));
+    let hover = colors::to_c32(colors::chrome_hover(pal));
     let accent = colors::to_c32(pal.block_highlight);
     let text = colors::to_c32(pal.foreground);
-    let line = colors::to_c32(colors::hairline(&pal));
+    let line = colors::to_c32(colors::hairline(pal));
 
     let mut style = Style {
         visuals: Visuals::dark(),
@@ -79,7 +79,7 @@ pub fn sync(ctx: &Context, theme_name: &str, font_size: f32, uist: &mut UiState)
     style.visuals.widgets.inactive.weak_bg_fill = hover;
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text);
     style.visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    style.visuals.widgets.hovered.weak_bg_fill = colors::to_c32(colors::divider(&pal));
+    style.visuals.widgets.hovered.weak_bg_fill = colors::to_c32(colors::divider(pal));
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent.gamma_multiply(0.6));
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, text);
     style.visuals.widgets.hovered.corner_radius = CornerRadius::same(4);

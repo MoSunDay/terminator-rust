@@ -25,6 +25,12 @@ pub fn poll() -> Option<Polled> {
 
 #[cfg(target_os = "linux")]
 fn query_x11() -> Option<Polled> {
+    // On Wayland (even when XWayland exposes DISPLAY), XQueryPointer only
+    // reports the last X11-surface pointer state and returns button=0 over
+    // native Wayland surfaces, aborting tab drags and edge resizes on frame 1.
+    if crate::input::ime::is_wayland() {
+        return None;
+    }
     use std::cell::RefCell;
     use x11_dl::xlib::{Display, Xlib};
 

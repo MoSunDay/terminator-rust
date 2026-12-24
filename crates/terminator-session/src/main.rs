@@ -4,6 +4,7 @@ mod client;
 mod path;
 mod protocol;
 mod pty;
+mod ring;
 mod server;
 
 use anyhow::{bail, Result};

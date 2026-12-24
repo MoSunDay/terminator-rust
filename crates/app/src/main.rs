@@ -3,6 +3,8 @@
 mod actions;
 mod app_icon;
 mod attention;
+#[cfg(test)]
+mod bench_hotpaths;
 mod input;
 mod ipc;
 mod persist;
@@ -18,7 +20,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::ViewportBuilder;
-use log::warn;
 
 use crate::state::{data, fresh_keep_prefs, fresh_state, AppState, Data};
 
@@ -48,6 +49,8 @@ struct Terminator {
     path: std::path::PathBuf,
     /// Control socket (UDS) when startup succeeded; None = disabled.
     ipc: Option<ipc::server::Ipc>,
+    /// Coalescing background state writer (avoids UI-thread fsync stalls).
+    writer: persist::writer::AsyncWriter,
 }
 
 impl Terminator {
@@ -154,10 +157,17 @@ impl Terminator {
                 render::cadence::request_root_after(&wake_ctx, delay);
             }
         }));
+        let ipc = ipc::server::start(&cc.egui_ctx);
+        if let Some(ref srv) = ipc {
+            let sock = srv.sock_path().to_path_buf();
+            d.ipc_sock = Some(sock.clone());
+            d.sess.ipc_sock = Some(sock);
+        }
         Self {
             data: d,
             path,
-            ipc: ipc::server::start(&cc.egui_ctx),
+            ipc,
+            writer: persist::writer::new_writer(),
         }
     }
 
@@ -165,10 +175,13 @@ impl Terminator {
         if !self.data.dirty {
             return;
         }
-        if let Err(e) = persist::save(&self.path, &self.data.st) {
-            warn!("save state: {e}");
-        }
+        persist::writer::schedule(&self.writer, &self.path, &self.data.st);
         self.data.dirty = false;
+    }
+
+    fn flush_state(&mut self) {
+        self.save_if_dirty();
+        persist::writer::flush(&self.writer);
     }
 }
 
@@ -193,14 +206,14 @@ impl eframe::App for Terminator {
         NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
         render::cadence::observe(Some(false), Some(true));
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_if_dirty();
+            self.flush_state();
         }
         self.data.st.active = self.data.st.focus;
         if let Some(i) = self.ipc.as_mut() {
             ipc::server::drain(i, &mut self.data);
         }
         let pal = render::colors::palette_of(&self.data.st.theme_name);
-        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        terminal_theme::sync(&mut self.data.sess, pal, self.data.st.settings.bg_color);
         for pane in session_map::pump_all(&mut self.data.sess) {
             self.data.ui.notices.insert(pane);
         }
@@ -213,10 +226,12 @@ impl eframe::App for Terminator {
             &mut self.data.ui,
             &mut self.data.dirty,
         );
-        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        let pal = render::colors::palette_of(&self.data.st.theme_name);
+        terminal_theme::sync(&mut self.data.sess, pal, self.data.st.settings.bg_color);
         self.data.st.active = self.data.st.focus;
         self.save_if_dirty();
         if self.data.ui.quitting {
+            self.flush_state();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Only non-visual deadlines (spawn/reconnect backoff, exit grace) wake
@@ -269,7 +284,7 @@ impl eframe::App for Terminator {
         // (root viewport; secondaries guard inside their own pass).
         render::surface_guard::apply(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_if_dirty();
+            self.flush_state();
         }
 
         let theme = self.data.st.theme_name.clone();
@@ -289,7 +304,7 @@ impl eframe::App for Terminator {
         // with the painted theme, then drain every session's pty output
         // once, before any pass renders a frame snapshot.
         let pal = render::colors::palette_of(&theme);
-        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        terminal_theme::sync(&mut self.data.sess, pal, self.data.st.settings.bg_color);
         let mut noticed = false;
         for pane in session_map::pump_all(&mut self.data.sess) {
             self.data.ui.notices.insert(pane);
@@ -319,7 +334,10 @@ impl eframe::App for Terminator {
         render::cadence::finish_viewports();
         // Panes spawned by this frame's ensure_sessions get their theme
         // defaults before the next frame's pump parses their first output.
-        terminal_theme::sync(&mut self.data.sess, &pal, self.data.st.settings.bg_color);
+        // Re-resolve after inspector/secondaries so a theme change this frame
+        // syncs to every session before the next frame's pump parses output.
+        let pal = render::colors::palette_of(&self.data.st.theme_name);
+        terminal_theme::sync(&mut self.data.sess, pal, self.data.st.settings.bg_color);
         self.data.shapes.end_frame(&ctx);
         self.data.st.active = self.data.st.focus;
 
@@ -330,6 +348,7 @@ impl eframe::App for Terminator {
         // re-enters ui() once to save; ensure_sessions must not resurrect
         // a tab in between). Secondaries closing never sets this.
         if self.data.ui.quitting {
+            self.flush_state();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 

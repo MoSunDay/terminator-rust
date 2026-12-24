@@ -69,7 +69,9 @@ fn consume(db: &str, session: &str, seq: i64, delivery: &str) -> anyhow::Result<
 /// schema bootstrap so schema guards in `db` accept it.
 fn create(path: &str, session: &str) -> anyhow::Result<()> {
     if let Some(dir) = Path::new(path).parent() {
-        std::fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     let conn = Connection::open(path)?;
     conn.execute_batch(

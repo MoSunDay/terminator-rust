@@ -43,7 +43,7 @@ pub fn preview(frame: &Frame, composing: bool, span: u16) -> Cow<'_, Frame> {
     if !copy.cells.is_empty() {
         copy.cells.remove(0);
         copy.cells
-            .push(vec![Default::default(); usize::from(frame.cols)]);
+            .push(vec![Default::default(); usize::from(frame.cols)].into());
     }
     Cow::Owned(copy)
 }
@@ -73,7 +73,8 @@ mod tests {
                     8
                 ];
                 3
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }

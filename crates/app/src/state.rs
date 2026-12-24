@@ -443,28 +443,32 @@ pub fn tab_edit_orphaned(tree: &LayoutTree, anchor: PaneId) -> bool {
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-pub fn kind_label(kind: &PaneKind) -> String {
+pub fn kind_label(kind: &PaneKind) -> std::borrow::Cow<'_, str> {
     match kind {
-        PaneKind::Local => "shell".to_string(),
+        PaneKind::Local => std::borrow::Cow::Borrowed("shell"),
         PaneKind::Remote(t) => {
             if t.label.is_empty() {
-                t.host.clone()
+                std::borrow::Cow::Borrowed(t.host.as_str())
             } else {
-                format!("{}/{}", t.label, t.session_name)
+                std::borrow::Cow::Owned(format!("{}/{}", t.label, t.session_name))
             }
         }
     }
 }
 
 /// Title precedence: manual override, then OSC 0/2 title, then kind label.
-pub fn effective_title(manual: Option<&str>, osc: &str, kind: &PaneKind) -> String {
+pub fn effective_title<'a>(
+    manual: Option<&'a str>,
+    osc: &'a str,
+    kind: &'a PaneKind,
+) -> std::borrow::Cow<'a, str> {
     if let Some(m) = manual {
         if !m.trim().is_empty() {
-            return m.to_string();
+            return std::borrow::Cow::Borrowed(m);
         }
     }
     if !osc.is_empty() {
-        return osc.to_string();
+        return std::borrow::Cow::Borrowed(osc);
     }
     kind_label(kind)
 }
@@ -537,9 +541,10 @@ pub struct Data {
     pub sess: crate::session_map::SessionMap,
     pub ui: UiState,
     pub registry: Vec<RemoteTarget>,
-    /// Per-pane per-pane layered row/bg shape caches (see `render::row_cache`):
-    /// an unchanged VT frame skips the whole grid-to-shape rebuild.
+    /// Per-pane layered row/bg shape caches (see `render::row_cache`).
     pub shapes: crate::render::row_cache::Cache,
+    /// Bound IPC control socket path (used to reject self-migration deadlocks).
+    pub ipc_sock: Option<std::path::PathBuf>,
     pub dirty: bool,
 }
 
@@ -550,6 +555,7 @@ pub fn data(st: AppState, registry: Vec<RemoteTarget>) -> Data {
         ui: ui_state(),
         registry,
         shapes: Default::default(),
+        ipc_sock: None,
         dirty: false,
     }
 }

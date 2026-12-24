@@ -21,6 +21,9 @@ pub fn tab_needs_badge(
 
 /// Visiting an active tab acknowledges every pane notice in that tab.
 pub fn acknowledge_active(st: &AppState, ui: &mut UiState, window: usize) {
+    if ui.notices.is_empty() {
+        return;
+    }
     let Some(tab) = st
         .windows
         .get(window)
@@ -34,6 +37,9 @@ pub fn acknowledge_active(st: &AppState, ui: &mut UiState, window: usize) {
 }
 
 pub fn discard_closed(st: &AppState, ui: &mut UiState) {
+    if ui.notices.is_empty() {
+        return;
+    }
     ui.notices.retain(|id| st.panes.contains_key(id));
 }
 

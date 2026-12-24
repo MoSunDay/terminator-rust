@@ -77,12 +77,18 @@ pub fn remote_plan(target: &RemoteTarget, preflight_ok: bool) -> SpawnPlan {
     } else {
         None
     };
+    let locale_env = if cfg!(target_os = "macos") {
+        // macOS lacks glibc's `C.UTF-8`; `LC_CTYPE=UTF-8` is supported natively.
+        "LC_CTYPE=UTF-8"
+    } else {
+        "LC_ALL=C.UTF-8"
+    };
     SpawnPlan {
         argv: ssh_argv(target, remote_cmd.as_deref()),
         env: vec![
             "TERM=xterm-256color".to_string(),
             "TERM_PROGRAM=terminator-rust".to_string(),
-            "LC_ALL=C.UTF-8".to_string(),
+            locale_env.to_string(),
         ],
     }
 }
@@ -138,12 +144,17 @@ mod tests {
     fn remote_plan_with_preflight_carries_bootstrap() {
         let plan = remote_plan(&target(), true);
         assert_eq!(plan.argv.first().map(String::as_str), Some("ssh"));
+        let expected_locale = if cfg!(target_os = "macos") {
+            "LC_CTYPE=UTF-8"
+        } else {
+            "LC_ALL=C.UTF-8"
+        };
         assert_eq!(
             plan.env,
             vec![
                 "TERM=xterm-256color",
                 "TERM_PROGRAM=terminator-rust",
-                "LC_ALL=C.UTF-8",
+                expected_locale,
             ]
         );
         let last = plan.argv.last().expect("remote cmd argv");

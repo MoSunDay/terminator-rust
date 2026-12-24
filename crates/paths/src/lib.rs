@@ -8,6 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Config root: `$HOME/.terminator-rust`, or a relative
 /// `.terminator-rust` when HOME is unset/empty (same fallback shape the
@@ -28,6 +29,12 @@ pub fn runtime_dir() -> PathBuf {
     let dir = runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         log::warn!("runtime dir: create {}: {e}", dir.display());
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     dir
 }
@@ -70,12 +77,15 @@ fn legacy_base(xdg: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
     }
 }
 
-/// Copy `dir_old/name` to `dir_new/name` when the new file is absent and
-/// the legacy one is a regular file. Always returns `dir_new/name`;
-/// create/copy failures are logged, never propagated.
+/// Atomically copy `dir_old/name` to `dir_new/name` via a unique sibling `.tmp`
+/// file + `rename` when the new file is absent and the legacy one is a regular
+/// file. Always returns `dir_new/name`; create/copy/rename failures clean up
+/// the temp file and are logged, never propagated.
 fn migrate_into(dir_new: &Path, dir_old: &Path, name: &str) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let target = dir_new.join(name);
-    if target.is_file() || !dir_old.join(name).is_file() {
+    let src = dir_old.join(name);
+    if target.is_file() || !src.is_file() {
         return target;
     }
     if let Some(parent) = target.parent() {
@@ -90,12 +100,53 @@ fn migrate_into(dir_new: &Path, dir_old: &Path, name: &str) -> PathBuf {
             }
         }
     }
-    if let Err(e) = std::fs::copy(dir_old.join(name), &target) {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let tmp = target.with_file_name(format!("{base_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::copy(&src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
         log::warn!(
             "migrate legacy config: {} -> {}: {e}",
-            dir_old.join(name).display(),
-            target.display()
+            src.display(),
+            tmp.display()
         );
+        return target;
+    }
+    // Publish with `hard_link` so a concurrent writer that already created
+    // `target` is NEVER overwritten; fall back to `rename` only on filesystems
+    // that do not support hard links.
+    match std::fs::hard_link(&tmp, &target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            if !target.is_file() {
+                if let Err(re) = std::fs::rename(&tmp, &target) {
+                    let _ = std::fs::remove_file(&tmp);
+                    log::warn!(
+                        "migrate legacy config: publish {} -> {}: {re}",
+                        tmp.display(),
+                        target.display()
+                    );
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!(
+                "migrate legacy config: publish {} -> {}: {e}",
+                tmp.display(),
+                target.display()
+            );
+        }
     }
     target
 }

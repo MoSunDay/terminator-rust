@@ -11,7 +11,7 @@ version.workspace = true
 name = "terminator-ctl"
 path = "src/main.rs"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dependencies]

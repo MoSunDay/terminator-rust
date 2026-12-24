@@ -125,11 +125,23 @@ fn push_families(defs: &mut FontDefinitions) {
         if !list.iter().any(|name| name == MONO_FONT_NAME) {
             list.insert(0, MONO_FONT_NAME.to_string());
         }
+        // Place embedded CJK and terminal symbols immediately after Maple Mono
+        // so non-Latin / symbol lookups do not probe Hack / Ubuntu-Light first.
+        // Keep EMOJI_FONT_NAME last (it is the cmap complement of egui's
+        // built-in NotoEmoji-Regular).
+        let insert_at = list
+            .iter()
+            .position(|name| name == MONO_FONT_NAME)
+            .map_or(0, |i| i + 1);
         if !list.iter().any(|name| name == CJK_FONT_NAME) {
-            list.push(CJK_FONT_NAME.to_string());
+            list.insert(insert_at, CJK_FONT_NAME.to_string());
         }
+        let sym_at = list
+            .iter()
+            .position(|name| name == CJK_FONT_NAME)
+            .map_or(insert_at, |i| i + 1);
         if !list.iter().any(|name| name == SYM_FONT_NAME) {
-            list.push(SYM_FONT_NAME.to_string());
+            list.insert(sym_at, SYM_FONT_NAME.to_string());
         }
         if !list.iter().any(|name| name == EMOJI_FONT_NAME) {
             list.push(EMOJI_FONT_NAME.to_string());

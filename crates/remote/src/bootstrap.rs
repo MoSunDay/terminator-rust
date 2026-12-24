@@ -24,6 +24,59 @@ pub fn remote_probe_command() -> &'static str {
     "command -v terminator-session || echo NO_SESSION_KEEPER"
 }
 
+/// True when an SSH host or user token cannot smuggle options (`-o...`),
+/// `ssh://` URIs, path separators, or ASCII/Unicode whitespace or control
+/// characters into `ssh` or remote shell invocations.
+pub fn is_safe_ssh_token(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.contains("://")
+        && !value.contains('/')
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// Max byte length accepted for a remote keeper session name.
+const MAX_SESSION_NAME_LEN: usize = 80;
+
+/// Validate `target.host`, optional `target.user`, optional `target.port`, and
+/// `target.session_name` against SSH option injection (`-oProxyCommand=...`),
+/// user-smuggling `@`, zero ports, and unsafe keeper session names.
+pub fn validate_target(target: &RemoteTarget) -> anyhow::Result<()> {
+    if !is_safe_ssh_token(&target.host) || target.host.contains('@') {
+        anyhow::bail!(
+            "invalid ssh host {:?}: must be non-empty, not start with '-', and contain no '@', whitespace, or control characters",
+            target.host
+        );
+    }
+    if let Some(user) = target.user.as_deref() {
+        if !user.is_empty() && (!is_safe_ssh_token(user) || user.contains('@')) {
+            anyhow::bail!(
+                "invalid ssh user {:?}: must not start with '-', contain '@', whitespace, or control characters",
+                user
+            );
+        }
+    }
+    if target.port == Some(0) {
+        anyhow::bail!("invalid ssh port 0: must be 1..=65535");
+    }
+    let sn = target.session_name.as_str();
+    let valid_sn = !sn.is_empty()
+        && sn.len() <= MAX_SESSION_NAME_LEN
+        && !sn.starts_with('-')
+        && sn
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid_sn {
+        anyhow::bail!(
+            "invalid remote session name {:?}: must be 1..={MAX_SESSION_NAME_LEN} chars of [a-z0-9-] and not start with '-'",
+            sn
+        );
+    }
+    Ok(())
+}
+
 /// SSH forces a PTY and detects connections that have stopped responding.
 pub fn ssh_argv(target: &RemoteTarget, remote_cmd: Option<&str>) -> Vec<String> {
     let mut argv = vec![
@@ -44,6 +97,9 @@ pub fn ssh_argv(target: &RemoteTarget, remote_cmd: Option<&str>) -> Vec<String> 
         argv.push("-p".to_string());
         argv.push(port.to_string());
     }
+    // Terminate option parsing before the destination so a host or user
+    // starting with '-' can never be interpreted as an ssh flag (e.g. -oProxyCommand).
+    argv.push("--".to_string());
     argv.push(match &target.user {
         Some(user) if !user.is_empty() => format!("{user}@{}", target.host),
         _ => target.host.clone(),
@@ -87,7 +143,54 @@ mod tests {
         let argv = ssh_argv(&target("work"), Some("echo hi"));
         assert_eq!(argv.first().map(String::as_str), Some("ssh"));
         assert_eq!(argv.last().map(String::as_str), Some("echo hi"));
-        assert!(argv.contains(&"alice@box.example.net".to_string()));
+        let dash_pos = argv.iter().position(|a| a == "--").expect("end-of-options");
+        assert_eq!(argv[dash_pos + 1], "alice@box.example.net");
         assert!(argv.contains(&"2222".to_string()));
+    }
+
+    #[test]
+    fn validate_target_rejects_option_injection_and_control_chars() {
+        assert!(validate_target(&target("work")).is_ok());
+
+        for bad_host in [
+            "",
+            "-oProxyCommand=id",
+            "-Jjump",
+            "host name",
+            "host\u{00a0}name",
+            "host\u{0085}name",
+            "host\nname",
+            "host\0name",
+            "evil@box.example.net",
+            "ssh://evil.example.net",
+            "host/path",
+        ] {
+            let mut t = target("work");
+            t.host = bad_host.into();
+            assert!(validate_target(&t).is_err(), "host {bad_host:?} must fail");
+        }
+        // IPv6 literals remain valid.
+        let mut ipv6 = target("work");
+        ipv6.host = "2001:db8::1".into();
+        assert!(validate_target(&ipv6).is_ok());
+        for bad_user in ["-oProxyCommand=id", "a b", "a\tb", "a@b", "a\nb"] {
+            let mut t = target("work");
+            t.user = Some(bad_user.into());
+            assert!(validate_target(&t).is_err(), "user {bad_user:?} must fail");
+        }
+        let mut zero_port = target("work");
+        zero_port.port = Some(0);
+        assert!(validate_target(&zero_port).is_err(), "port 0 must fail");
+        for bad_sess in ["", "-bad", "UPPER", "has space", "a/b", &"a".repeat(81)] {
+            let t = target(bad_sess);
+            assert!(
+                validate_target(&t).is_err(),
+                "session {bad_sess:?} must fail"
+            );
+        }
+        // Empty user means "let ssh decide", so it stays valid.
+        let mut empty_user = target("work");
+        empty_user.user = Some(String::new());
+        assert!(validate_target(&empty_user).is_ok());
     }
 }

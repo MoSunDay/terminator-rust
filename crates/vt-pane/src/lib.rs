@@ -6,6 +6,8 @@
 //! channel each frame, then snapshots the render state into plain data
 //! (`Frame`) that carries no libghostty types or lifetimes.
 
+#[cfg(test)]
+mod bench_hotpaths;
 pub mod clipboard;
 pub mod effects;
 pub mod links;
@@ -20,4 +22,4 @@ pub mod viewport;
 
 pub use pty::{dup_fd, pty_resize, pty_wait, pty_write, PtyHandle};
 pub use task::{PtyEvent, Session, SessionOpts, Wake};
-pub use term::{CellData, Frame, FrameCursor};
+pub use term::{CellData, CellText, Frame, FrameCursor};

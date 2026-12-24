@@ -3,6 +3,8 @@
 //! Everything here is a plain data struct or a free function: no traits, no
 //! dynamic dispatch, no renderer types.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// 8-bit-per-channel RGB color.
@@ -42,7 +44,7 @@ impl std::error::Error for ParseHexError {}
 /// 16 base colors + bright variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Palette {
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub foreground: Rgb,
     pub background: Rgb,
     pub cursor: Rgb,
@@ -107,10 +109,20 @@ fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
+/// Normalize blend factor into `0.0..=1.0`, mapping `NaN` to `0.0` so
+/// blending never degenerates to black `(0, 0, 0)`.
+fn clamp01(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
 /// Linear blend from `a` to `b` at factor `t` (clamped to `0.0..=1.0`):
-/// `t = 0` yields `a`, `t = 1` yields `b`.
+/// `t = 0` yields `a`, `t = 1` yields `b`, `NaN` yields `a`.
 pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
+    let t = clamp01(t);
     Rgb {
         r: lerp_channel(a.r, b.r, t),
         g: lerp_channel(a.g, b.g, t),
@@ -119,10 +131,10 @@ pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
 }
 
 /// Composite `fg` over `bg` with `alpha` clamped to `0.0..=1.0`
-/// (`0.0` = fully `bg`, `1.0` = fully `fg`). Used for pane transparency:
+/// (`0.0` or `NaN` = fully `bg`, `1.0` = fully `fg`). Used for pane transparency:
 /// a pane background color blended over the theme background.
 pub fn with_alpha_over(fg: Rgb, bg: Rgb, alpha: f32) -> Rgb {
-    let a = alpha.clamp(0.0, 1.0);
+    let a = clamp01(alpha);
     Rgb {
         r: lerp_channel(bg.r, fg.r, a),
         g: lerp_channel(bg.g, fg.g, a),
@@ -286,6 +298,7 @@ mod tests {
         assert_eq!(mix(a, b, -3.0), a);
         assert_eq!(mix(a, b, 4.0), b);
         assert_eq!(mix(a, b, 0.5), rgb(128, 128, 128));
+        assert_eq!(mix(rgb(40, 50, 60), b, f32::NAN), rgb(40, 50, 60));
     }
 
     #[test]
@@ -296,6 +309,7 @@ mod tests {
         assert_eq!(with_alpha_over(fg, bg, 0.0), bg);
         assert_eq!(with_alpha_over(fg, bg, 2.0), fg);
         assert_eq!(with_alpha_over(fg, bg, -1.0), bg);
+        assert_eq!(with_alpha_over(fg, bg, f32::NAN), bg);
         assert_eq!(with_alpha_over(fg, bg, 0.5), rgb(128, 0, 128));
         assert_eq!(with_alpha_over(fg, fg, 0.5), fg);
     }

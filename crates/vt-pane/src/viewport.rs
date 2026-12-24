@@ -23,9 +23,47 @@ pub fn page_delta(rows: u16, up: bool) -> isize {
 }
 
 /// Scroll the viewport by signed `lines` (up = negative); the engine clamps.
+/// Rotates cached rows and serves previously visited scrollback lines from
+/// `ScrollCache` without calling `render_state.update()`.
 pub fn scroll_by(sess: &mut Session, lines: isize) {
+    if lines == 0 {
+        return;
+    }
+    let tracked = sess
+        .cache_valid
+        .then_some(sess.scroll_cache.viewport_offset)
+        .flatten();
+    let before_geom = if let Some(off) = tracked {
+        Some((
+            off,
+            sess.scroll_cache.total_lines,
+            sess.scroll_cache.viewport_len,
+        ))
+    } else {
+        sess.term
+            .scrollbar()
+            .ok()
+            .map(|s| (s.offset, s.total, s.len))
+    };
     sess.term.scroll_viewport(ScrollViewport::Delta(lines));
-    crate::task::invalidate_frame(sess);
+    let after = sess.term.scrollbar().ok();
+    match (before_geom, after) {
+        (Some((b, bt, bl)), Some(a)) if tracked.is_some() && (bt != a.total || bl != a.len) => {
+            // Terminal grew/shrank behind the cache (e.g. direct vt_write in tests).
+            let _ = b;
+            crate::task::invalidate_frame(sess);
+        }
+        (Some((b, _, _)), Some(a)) if b == a.offset => {}
+        (Some((b, _, _)), Some(a)) => {
+            let shift = (a.offset as i64) - (b as i64);
+            crate::task::invalidate_frame_scroll_at(
+                sess,
+                shift,
+                Some((b, a.offset, a.total, a.len)),
+            );
+        }
+        _ => crate::task::invalidate_frame(sess),
+    }
 }
 
 /// Jump to the top of the scrollback history.

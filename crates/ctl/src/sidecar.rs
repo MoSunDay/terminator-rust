@@ -3,10 +3,13 @@
 //! re-allocated per app run; names are the stable addressing key.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+
+const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
@@ -31,25 +34,27 @@ pub fn sidecar_path() -> PathBuf {
 
 /// Load the sidecar; a missing file is an empty map, a corrupt one is an
 /// error (names are addressing keys -- silently wiping them is worse).
+/// Enforces a hard 1 MiB read cap via `Read::take` (safe even for FIFOs/pipes
+/// where `metadata().len()` reports 0).
 pub fn load(path: &std::path::Path) -> Result<Links> {
-    // Size guard: the sidecar is a handful of names, so anything over
-    // 1 MiB is a stray file (or device), not links worth parsing.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > 1024 * 1024 {
-            return Err(anyhow!(
-                "{} is {} bytes (limit 1 MiB)",
-                path.display(),
-                meta.len()
-            ));
-        }
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Links::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read {}", path.display()))?;
+    if raw.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(anyhow!(
+            "{} exceeds 1 MiB limit ({} bytes read)",
+            path.display(),
+            raw.len()
+        ));
     }
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Links::default()),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-    }
+    let text = String::from_utf8(raw).with_context(|| format!("utf8 {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Load, set one pane's link and save atomically (tmp + rename).
@@ -60,9 +65,21 @@ pub fn set(path: &std::path::Path, pane: &str, link: Link) -> Result<()> {
 }
 
 /// Load and drop one pane's link (no error when absent).
+#[cfg(test)]
 pub fn remove(path: &std::path::Path, pane: &str) -> Result<()> {
+    remove_keys(path, &[pane])
+}
+
+/// Load and drop all matching keys in a single atomic save (no-op when none exist).
+pub fn remove_keys(path: &std::path::Path, keys: &[&str]) -> Result<()> {
     let mut all = load(path)?;
-    if all.links.remove(pane).is_some() {
+    let mut removed = false;
+    for &key in keys {
+        if all.links.remove(key).is_some() {
+            removed = true;
+        }
+    }
+    if removed {
         save(path, &all)?;
     }
     Ok(())
@@ -70,7 +87,9 @@ pub fn remove(path: &std::path::Path, pane: &str) -> Result<()> {
 
 fn save(path: &std::path::Path, links: &Links) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        }
     }
     // Unique tmp suffix: the pid separates concurrent `oc link` PROCESSES,
     // the in-process counter separates writers within one process -- a
@@ -78,8 +97,27 @@ fn save(path: &std::path::Path, links: &Links) -> Result<()> {
     // oc command then errors until the file is deleted by hand.
     let tmp = path.with_extension(format!("json.{}.tmp", tmp_suffix()));
     let text = serde_json::to_string_pretty(links).context("serialize links")?;
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("install {}", path.display()))
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("install {}", path.display()));
+    }
+    Ok(())
 }
 
 /// pid + per-call counter: unique across processes and threads alike.
@@ -176,5 +214,21 @@ mod tests {
         let all = load(&p).unwrap(); // parse succeeds = never torn
         assert!(!all.links.is_empty());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rename_failure_cleans_up_tmp_file() {
+        let dir = std::env::temp_dir().join(format!("oc-links-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target.json")).unwrap();
+        let res = save(&dir.join("target.json"), &Links::default());
+        assert!(res.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

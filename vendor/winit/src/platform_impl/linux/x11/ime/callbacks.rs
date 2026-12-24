@@ -7,7 +7,10 @@ use super::{ffi, XConnection, XError};
 
 use super::context::{ImeContext, ImeContextCreationError};
 use super::inner::{close_im, ImeInner};
-use super::input_method::PotentialInputMethods;
+use super::input_method::{
+    restore_locale_modifiers, save_and_set_locale_modifiers, with_locale_modifiers,
+    PotentialInputMethods,
+};
 
 pub(crate) unsafe fn xim_set_callback(
     xconn: &Arc<XConnection>,
@@ -59,6 +62,44 @@ pub(crate) unsafe fn unset_instantiate_callback(
         )
     };
     xconn.check_errors()
+}
+
+/// Idempotently register `xim_instantiate_callback` for `inner`, avoiding
+/// duplicate registrations with Xlib. Always applies `XMODIFIERS` so the
+/// callback watches the configured XIM server (not a `@im=local` fallback)
+/// and matches the modifier used when unregistering.
+pub(crate) unsafe fn register_instantiate_callback(inner: *mut ImeInner) -> Result<(), XError> {
+    if inner.is_null() || unsafe { (*inner).instantiate_callback_registered } {
+        return Ok(());
+    }
+    let xconn = unsafe { Arc::clone(&(*inner).xconn) };
+    let xmods = unsafe { (*inner).potential_input_methods.xmodifiers_c_string() };
+    // Mark registered BEFORE calling Xlib so a synchronous `xim_instantiate_callback`
+    // that reconnects and calls `unregister_instantiate_callback` is not clobbered.
+    unsafe { (*inner).instantiate_callback_registered = true };
+    // Release `GLOBAL_LOCK` around `XRegisterIMInstantiateCallback` because Xlib
+    // may invoke `xim_instantiate_callback` -> `open_im` synchronously on this thread.
+    let prev = save_and_set_locale_modifiers(&xconn, xmods.as_deref());
+    let res = unsafe { set_instantiate_callback(&xconn, inner as ffi::XPointer) };
+    restore_locale_modifiers(&xconn, prev);
+    if res.is_err() {
+        unsafe { (*inner).instantiate_callback_registered = false };
+    }
+    res
+}
+
+/// Idempotently unregister `xim_instantiate_callback` for `inner` before
+/// freeing `ImeInner` or after reconnecting to the configured XIM server.
+pub(crate) unsafe fn unregister_instantiate_callback(inner: *mut ImeInner) -> Result<(), XError> {
+    if inner.is_null() || !unsafe { (*inner).instantiate_callback_registered } {
+        return Ok(());
+    }
+    unsafe { (*inner).instantiate_callback_registered = false };
+    let xconn = unsafe { Arc::clone(&(*inner).xconn) };
+    let xmods = unsafe { (*inner).potential_input_methods.xmodifiers_c_string() };
+    with_locale_modifiers(&xconn, xmods.as_deref(), || unsafe {
+        unset_instantiate_callback(&xconn, inner as ffi::XPointer)
+    })
 }
 
 pub(crate) unsafe fn set_destroy_callback(
@@ -122,9 +163,11 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
     for (window, old_context) in unsafe { (*inner).contexts.iter() } {
         let spot = old_context.as_ref().map(|old_context| old_context.ic_spot);
 
-        // Check if the IME was allowed on that context.
-        let is_allowed =
-            old_context.as_ref().map(|old_context| old_context.is_allowed()).unwrap_or_default();
+        // Prefer tracked `desired_allowed` so windows created or updated while
+        // `is_destroyed == true` retain their requested IME state on reconnect.
+        let is_allowed = unsafe { (*inner).desired_allowed.get(window).copied() }
+            .or_else(|| old_context.as_ref().map(|old_context| old_context.is_allowed()))
+            .unwrap_or_default();
 
         let new_context = {
             let result = unsafe {
@@ -172,7 +215,6 @@ pub unsafe extern "C" fn xim_instantiate_callback(
 ) {
     let inner: *mut ImeInner = client_data as _;
     if !inner.is_null() {
-        let xconn = unsafe { &(*inner).xconn };
         match unsafe { replace_im(inner) } {
             Ok(()) => unsafe {
                 // Only unregister once we actually reconnected to the configured XIM
@@ -180,7 +222,7 @@ pub unsafe extern "C" fn xim_instantiate_callback(
                 // while the server was still starting up, keep listening for the next
                 // `XIM_SERVERS` update.
                 if !(*inner).is_fallback {
-                    let _ = unset_instantiate_callback(xconn, client_data);
+                    let _ = unregister_instantiate_callback(inner);
                 }
             },
             Err(err) => unsafe {
@@ -204,24 +246,20 @@ pub unsafe extern "C" fn xim_destroy_callback(
     let inner: *mut ImeInner = client_data as _;
     if !inner.is_null() {
         unsafe { (*inner).is_destroyed = true };
-        let xconn = unsafe { &(*inner).xconn };
         // Attempt `replace_im` FIRST and honor its `is_fallback` result:
         // - If a replacement server (e.g. `fcitx5 --replace`) is already up,
-        //   `replace_im` connects directly with `is_fallback = false` (calling
-        //   `set_instantiate_callback` beforehand would fire synchronously,
-        //   unregister itself, and then let an unconditional `is_fallback = true`
-        //   poison all future restarts).
+        //   `replace_im` connects directly with `is_fallback = false`.
         // - Only register the instantiate callback when we fell back to `@im=local`
         //   or failed to open any IM.
         match unsafe { replace_im(inner) } {
             Ok(()) => {
                 if unsafe { (*inner).is_fallback } {
-                    let _ = unsafe { set_instantiate_callback(xconn, client_data) };
+                    let _ = unsafe { register_instantiate_callback(inner) };
                 }
             },
             Err(err) => {
                 tracing::warn!("Failed to open fallback input method after destroy: {err:?}");
-                let _ = unsafe { set_instantiate_callback(xconn, client_data) };
+                let _ = unsafe { register_instantiate_callback(inner) };
             },
         }
     }

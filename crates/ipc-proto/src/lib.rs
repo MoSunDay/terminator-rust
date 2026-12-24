@@ -9,6 +9,8 @@
 
 pub mod migrate;
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// Env var carrying the control socket path to pane children.
@@ -57,7 +59,7 @@ pub struct PaneInfo {
     /// Unique manual title, when set (the addressing key for `oc`/`send`).
     pub name: Option<String>,
     /// "local" or "remote" (remote panes carry the host label here).
-    pub kind: String,
+    pub kind: Cow<'static, str>,
     /// OSC 0/2 title reported by the program, "" when absent.
     pub osc_title: String,
     pub cols: u16,

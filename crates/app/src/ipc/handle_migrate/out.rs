@@ -5,8 +5,9 @@
 
 use std::io::{Read, Write};
 use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 use ipc_proto::migrate::{self, MigrateTab};
 use ipc_proto::{PaneSelector, Response};
@@ -22,10 +23,35 @@ use crate::state::Data;
 use super::wire::{focus_index, tab_title, wire_node};
 use super::{Leaf, IO_TIMEOUT, MAX_LINE, READER_JOIN};
 
+/// True when `target` resolves to the exact same bound Unix socket as `own`
+/// (either matching canonical paths or identical `(dev, ino)`).
+fn same_socket(own: Option<&Path>, target: &Path) -> bool {
+    let Some(own) = own else {
+        return false;
+    };
+    if own == target {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(own), std::fs::canonicalize(target)) {
+        if a == b {
+            return true;
+        }
+    }
+    if let (Ok(ma), Ok(mb)) = (std::fs::metadata(own), std::fs::metadata(target)) {
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sender half: hand the tab containing `pane` to the instance listening
 /// on `target` (a control-socket path). On success the local tab goes away
 /// while its children keep running under the target's control.
 pub fn migrate_out(data: &mut Data, pane: PaneSelector, target: String) -> Response {
+    if same_socket(data.ipc_sock.as_deref(), Path::new(&target)) {
+        return Response::err("cannot migrate a tab to the same instance");
+    }
     let id = match super::super::handle::resolve(&data.st, &pane) {
         Ok(id) => id,
         Err(resp) => return resp,
@@ -153,9 +179,11 @@ fn collect_leaves(
         let Some(s) = sess.map.get_mut(&id) else {
             return Err(format!("pane {id} has no live session to migrate"));
         };
-        let (cols, rows) = match vtask::frame(s) {
-            Ok(f) => (f.cols, f.rows),
-            Err(_) => (session_map::START_COLS, session_map::START_ROWS),
+        let (c, r) = vtask::grid_size(s);
+        let (cols, rows) = if c > 0 && r > 0 {
+            (c, r)
+        } else {
+            (session_map::START_COLS, session_map::START_ROWS)
         };
         out.push(Leaf {
             id,
@@ -170,10 +198,7 @@ fn collect_leaves(
 
 /// Block until a stopped reader thread has closed its master fd (bounded).
 pub fn wait_reader(sess: &vt_pane::Session) {
-    let deadline = Instant::now() + READER_JOIN;
-    while !vtask::reader_done(sess) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _ = vtask::wait_reader_done(sess, READER_JOIN);
 }
 
 /// Send the offer and read the ack. `Ok(panes)` means the target adopted
@@ -200,17 +225,28 @@ fn offer(target: &str, head: &[u8], payload: &[u8], fds: &[OwnedFd]) -> Result<u
 }
 
 fn read_ack(stream: &UnixStream) -> Option<Response> {
+    let deadline = std::time::Instant::now() + IO_TIMEOUT;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut scan_from = 0usize;
     let mut src: &UnixStream = stream;
-    while buf.len() <= MAX_LINE {
+    let nl = loop {
+        if buf.len() > MAX_LINE {
+            return None;
+        }
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            log::warn!("migrate: timed out waiting for ack");
+            return None;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         match src.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => break buf.len(),
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.contains(&b'\n') {
-                    break;
+                if let Some(pos) = buf[scan_from..].iter().position(|&b| b == b'\n') {
+                    break scan_from + pos;
                 }
+                scan_from = buf.len();
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
@@ -218,8 +254,8 @@ fn read_ack(stream: &UnixStream) -> Option<Response> {
                 return None;
             }
         }
-    }
-    let line = std::str::from_utf8(&buf).ok()?;
+    };
+    let line = std::str::from_utf8(&buf[..nl]).ok()?;
     serde_json::from_str(line.trim_end()).ok()
 }
 
@@ -232,6 +268,7 @@ fn commit(data: &mut Data, wi: usize, ti: usize, leaves: &[Leaf]) {
     for l in leaves {
         session_map::detach(&mut data.sess, l.id);
         data.st.panes.remove(&l.id);
+        data.ui.notices.remove(&l.id);
     }
     winops::drop_empty_window(&mut data.st, wi);
     data.st.collect_alloc();

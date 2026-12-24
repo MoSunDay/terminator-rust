@@ -94,7 +94,7 @@ pub fn show(ctx: &Context, d: &mut Data, idx: usize) {
 
 fn theme_section(ui: &mut egui::Ui, d: &mut Data) {
     let pal = crate::render::colors::palette_of(&d.st.theme_name);
-    section_title(ui, &pal, "Appearance");
+    section_title(ui, pal, "Appearance");
     let current = d.st.theme_name.clone();
     ui.horizontal(|ui| {
         ui.label("Theme:");
@@ -131,7 +131,7 @@ fn theme_section(ui: &mut egui::Ui, d: &mut Data) {
 fn splits_section(ui: &mut egui::Ui, d: &mut Data) {
     section_title(
         ui,
-        &crate::render::colors::palette_of(&d.st.theme_name),
+        crate::render::colors::palette_of(&d.st.theme_name),
         "Splits",
     );
     // Settings is Copy: edit a copy, then write back and flag dirty when it
@@ -178,7 +178,7 @@ fn splits_section(ui: &mut egui::Ui, d: &mut Data) {
 /// so a per-frame re-render cannot wipe what the user is typing.
 fn bg_section(ui: &mut egui::Ui, d: &mut Data) {
     let pal = crate::render::colors::palette_of(&d.st.theme_name);
-    section_title(ui, &pal, "Terminal background");
+    section_title(ui, pal, "Terminal background");
     let mut s = d.st.settings;
     let mut touched = false;
     if ui
@@ -189,8 +189,10 @@ fn bg_section(ui: &mut egui::Ui, d: &mut Data) {
     }
     ui.label("Background override:");
     // Palette swatch row: one click applies the color (and re-seeds the
-    // hex field to match, like the old per-pane popup did).
-    let buf_id = egui::Id::new("settings_bg_hex");
+    // hex field to match, like the old per-pane popup did). Salt by win_id so
+    // multiple open Settings panels never clobber each other's hex draft.
+    let win_id = d.st.win().map(|w| w.id).unwrap_or(0);
+    let buf_id = egui::Id::new("settings_bg_hex").with(win_id);
     let mut buf = ui.ctx().data_mut(|data| {
         data.get_temp_mut_or_insert_with(buf_id, || {
             s.bg_color.map(theme::rgb_to_hex).unwrap_or_default()
@@ -198,7 +200,7 @@ fn bg_section(ui: &mut egui::Ui, d: &mut Data) {
         .clone()
     });
     ui.horizontal_wrapped(|ui| {
-        for sw in crate::render::colors::swatches(&pal) {
+        for sw in crate::render::colors::swatches(pal) {
             let fill = crate::render::colors::to_c32(sw);
             if ui
                 .add(egui::Button::new("  ").fill(fill))
@@ -240,7 +242,7 @@ fn bg_section(ui: &mut egui::Ui, d: &mut Data) {
 fn form_section(ui: &mut egui::Ui, d: &mut Data, reg_path: &Path) {
     section_title(
         ui,
-        &crate::render::colors::palette_of(&d.st.theme_name),
+        crate::render::colors::palette_of(&d.st.theme_name),
         "Remote",
     );
     let Data {
@@ -284,7 +286,7 @@ fn form_section(ui: &mut egui::Ui, d: &mut Data, reg_path: &Path) {
 fn registry_section(ui: &mut egui::Ui, d: &mut Data, reg_path: &Path) {
     section_title(
         ui,
-        &crate::render::colors::palette_of(&d.st.theme_name),
+        crate::render::colors::palette_of(&d.st.theme_name),
         "Saved hosts",
     );
     if d.registry.is_empty() {

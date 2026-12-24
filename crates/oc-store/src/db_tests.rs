@@ -58,9 +58,10 @@ INSERT INTO sessions (id, title, created_at, updated_at, workdir_hash)
 /// DDL with `session_inputs.recorded` dropped: schema-guard fixture.
 const DDL_NO_RECORDED: &str = "
 CREATE TABLE sessions (
-  id        TEXT PRIMARY KEY,
-  title     TEXT,
-  updated_at INTEGER NOT NULL
+  id           TEXT PRIMARY KEY,
+  title        TEXT,
+  workdir_hash TEXT,
+  updated_at   INTEGER NOT NULL
 );
 CREATE TABLE session_inputs (
   seq          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,11 +200,29 @@ fn receipts_ascending_and_limited() {
     // most recent receipt, returned ascending.
     assert_eq!(one[0].seq, 2);
 
-    // Unusable receipt (no seq) must be skipped, not fail the query.
+    // Unusable receipt (no seq) and malformed JSON must both be skipped IN SQL
+    // (CASE WHEN json_valid guarantees json_type never faults on bad JSON).
     add_event(&store, "steer_consumed", r#"{"text":"no seq here"}"#, 333);
+    add_event(&store, "queue_consumed", "{not valid json", 334);
     let receipts = store.receipts("s1", 10).expect("receipts after junk");
     assert_eq!(receipts.len(), 2);
+    let one_valid = store.receipts("s1", 1).expect("limit 1 after junk");
+    assert_eq!(one_valid.len(), 1);
+    assert_eq!(one_valid[0].seq, 2);
     assert!(store.receipts("s2", 10).expect("receipts s2").is_empty());
+
+    // PK input_status tracks pending -> promoted/recorded directly.
+    let seq = store.insert_input("s1", "steer", "pk check").expect("ins");
+    let st = store.input_status(seq).expect("status").expect("present");
+    assert!(!st.is_consumed());
+    store
+        .exec(&format!(
+            "UPDATE session_inputs SET promoted_seq = 99, recorded = 1 WHERE seq = {seq}"
+        ))
+        .expect("mark consumed");
+    let st2 = store.input_status(seq).expect("status2").expect("present");
+    assert!(st2.is_consumed());
+    assert!(store.input_status(999_999).expect("missing").is_none());
     cleanup(&dir);
 }
 
@@ -219,6 +238,11 @@ fn guards_reject_foreign_schemas_and_bad_requests() {
     }
     let err = open_rw(&db).expect_err("open downgraded db").to_string();
     assert!(err.contains("expected 18"), "{err}");
+    // Foreign/wrong-version DB must never have WAL sidecars created on disk.
+    assert!(
+        !db.with_extension("db-wal").exists(),
+        "open_rw must check schema before setting WAL mode"
+    );
     let err = open_ro(&db).expect_err("open ro downgraded db").to_string();
     assert!(err.contains("expected 18"), "{err}");
 
@@ -229,6 +253,40 @@ fn guards_reject_foreign_schemas_and_bad_requests() {
     }
     let err = open_rw(&bad).expect_err("open bad db").to_string();
     assert!(err.contains("recorded"), "{err}");
+
+    // Missing sessions.workdir_hash and missing session_events must be rejected.
+    let no_events = dir.join("no_events.db");
+    {
+        let conn = Connection::open(&no_events).expect("create no_events db");
+        conn.execute_batch(DDL).expect("ddl");
+        conn.execute_batch("DROP TABLE session_events;")
+            .expect("drop session_events");
+    }
+    let err = open_ro(&no_events)
+        .expect_err("missing session_events")
+        .to_string();
+    assert!(err.contains("session_events"), "{err}");
+
+    let no_whash = dir.join("no_whash.db");
+    {
+        let conn = Connection::open(&no_whash).expect("create no_whash db");
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER NOT NULL);
+             CREATE TABLE session_inputs (
+               seq INTEGER PRIMARY KEY, id TEXT, session_id TEXT, delivery TEXT, prompt TEXT,
+               images_json TEXT, display_text TEXT, admitted_seq INTEGER, promoted_seq INTEGER, recorded INTEGER
+             );
+             CREATE TABLE session_events (
+               seq INTEGER PRIMARY KEY, session_id TEXT, type TEXT, payload_json TEXT, ts INTEGER
+             );
+             PRAGMA user_version=18;",
+        )
+        .expect("ddl no_whash");
+    }
+    let err = open_ro(&no_whash)
+        .expect_err("missing workdir_hash")
+        .to_string();
+    assert!(err.contains("workdir_hash"), "{err}");
 
     let err = open_rw(&dir.join("missing.db"))
         .expect_err("open missing db")

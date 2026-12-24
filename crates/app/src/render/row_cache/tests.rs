@@ -20,6 +20,7 @@ fn cell() -> CellSize {
 }
 
 fn style(ctx: &egui::Context) -> StyleKey {
+    let pal = dracula();
     StyleKey {
         rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(90.0, 90.0)),
         cell: cell(),
@@ -28,6 +29,13 @@ fn style(ctx: &egui::Context) -> StyleKey {
         blink_on: true,
         pixels_per_point: 1.0,
         bake: super::BakeKey::for_context(ctx),
+        default_fg: Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        },
+        default_bg: Color::default(),
+        selection_bg: pal.selection_background,
     }
 }
 
@@ -35,7 +43,7 @@ fn frame(rows: u16, gens: Vec<u64>) -> VtFrame {
     VtFrame {
         cols: 10,
         rows,
-        cells: vec![vec![CellData::default(); 10]; rows as usize],
+        cells: vec![vec![CellData::default(); 10]; rows as usize].into(),
         row_gens: gens,
         cursor: FrameCursor {
             visible: true,
@@ -444,7 +452,7 @@ fn atlas_growth_inside_paint_bakes_against_the_final_size() {
     let chars: Vec<char> = "一二三四五六七八九十".chars().collect();
     for (i, ch) in chars.iter().enumerate() {
         fr.cells[0][i] = CellData {
-            text: ch.to_string(),
+            text: (*ch).into(),
             ..CellData::default()
         };
     }
@@ -565,3 +573,146 @@ fn bake_key_change_rebuilds_all_rows_and_bg() {
     assert_eq!(cache.row_builds - rows, 2, "tess options rebuild rows");
     drain(&ctx);
 }
+
+#[test]
+fn one_line_scroll_reuses_hashed_rows_from_scroll_pool() {
+    let (ctx, ui) = test_ui("row-cache-scroll-pool");
+    let mut cache = Cache::default();
+    let mut fr = frame(6, vec![1; 6]);
+    fr.cursor.visible = false;
+    for (y, row) in fr.cells.iter_mut().enumerate().take(6) {
+        row[0] = CellData {
+            text: ((b'A' + y as u8) as char).into(),
+            ..CellData::default()
+        };
+    }
+    vt_pane::term::refresh_hashes(&mut fr);
+    let st = style(&ctx);
+    cache.paint(&ctx, ui.painter(), 1, st, 1, &args(&dracula(), &fr, 0.0));
+    assert_eq!(cache.row_builds, 6);
+    drain(&ctx);
+
+    // Scroll 1 line: rows 1..6 shift to 0..5, row 5 gets brand-new text 'Z'.
+    ctx.begin_pass(egui::RawInput::default());
+    let ui2 = egui::Ui::new(
+        ctx.clone(),
+        egui::Id::new("row-cache-scroll-pool-2"),
+        egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 120.0))),
+    );
+    fr.cells.rotate_left(1);
+    fr.cells[5][0].text = "Z".into();
+    vt_pane::term::refresh_hashes(&mut fr);
+    for g in &mut fr.row_gens {
+        *g += 1;
+    }
+    let before = cache.row_builds;
+    cache.paint(&ctx, ui2.painter(), 1, st, 2, &args(&dracula(), &fr, 0.0));
+    assert_eq!(
+        cache.row_builds - before,
+        1,
+        "only the 1 new bottom row should bake; 5 shifted rows hit scroll_pool"
+    );
+    drain(&ctx);
+}
+
+#[test]
+fn theme_or_osc_default_color_change_rebuilds_all_rows_and_bg() {
+    let (ctx, ui) = test_ui("row-cache-default-colors");
+    let mut cache = Cache::default();
+    let mut fr = frame(2, vec![1, 1]);
+    vt_pane::term::refresh_hashes(&mut fr);
+    let mut st = style(&ctx);
+    cache.paint(&ctx, ui.painter(), 1, st, 1, &args(&dracula(), &fr, 0.0));
+    let rows_before = cache.row_builds;
+    let bg_before = cache.bg_builds;
+
+    // OSC 11 default_bg change (same row_gens and row_hashes) must invalidate.
+    fr.default_bg = Color {
+        r: 10,
+        g: 20,
+        b: 30,
+    };
+    st.default_bg = fr.default_bg;
+    cache.paint(&ctx, ui.painter(), 1, st, 1, &args(&dracula(), &fr, 0.0));
+    assert_eq!(cache.row_builds - rows_before, 2);
+    assert_eq!(cache.bg_builds - bg_before, 1);
+
+    // Selection background (theme change) must invalidate too.
+    let rows_before = cache.row_builds;
+    let bg_before = cache.bg_builds;
+    st.selection_bg = theme::Rgb {
+        r: 100,
+        g: 120,
+        b: 140,
+    };
+    cache.paint(&ctx, ui.painter(), 1, st, 1, &args(&dracula(), &fr, 0.0));
+    assert_eq!(cache.row_builds - rows_before, 2);
+    assert_eq!(cache.bg_builds - bg_before, 1);
+    drain(&ctx);
+}
+
+#[test]
+fn missing_row_generations_rebuild_when_frame_gen_advances() {
+    let (ctx, ui) = test_ui("row-cache-missing-gen-advance");
+    let mut cache = Cache::default();
+    let fr = frame(3, vec![]);
+    let st = style(&ctx);
+    cache.paint(&ctx, ui.painter(), 7, st, 1, &args(&dracula(), &fr, 0.0));
+    assert_eq!(cache.row_builds, 3);
+    cache.paint(&ctx, ui.painter(), 7, st, 2, &args(&dracula(), &fr, 0.0));
+    assert_eq!(
+        cache.row_builds, 6,
+        "frames without row_gens must rebuild when frame_gen advances"
+    );
+    drain(&ctx);
+}
+
+#[test]
+fn three_line_scroll_reuses_surviving_rows_in_place() {
+    let (ctx, ui) = test_ui("row-cache-scroll-3");
+    let mut cache = Cache::default();
+    let mut fr = frame(10, vec![1; 10]);
+    fr.cursor.visible = false;
+    for (y, row) in fr.cells.iter_mut().enumerate().take(10) {
+        row[0] = CellData {
+            text: ((b'A' + y as u8) as char).into(),
+            bg: Some(Color {
+                r: (y as u8) * 20,
+                g: 40,
+                b: 80,
+            }),
+            ..CellData::default()
+        };
+    }
+    vt_pane::term::refresh_hashes(&mut fr);
+    let st = style(&ctx);
+    cache.paint(&ctx, ui.painter(), 1, st, 1, &args(&dracula(), &fr, 0.0));
+    assert_eq!(cache.row_builds, 10);
+    drain(&ctx);
+
+    ctx.begin_pass(egui::RawInput::default());
+    let ui2 = egui::Ui::new(
+        ctx.clone(),
+        egui::Id::new("row-cache-scroll-3-next"),
+        egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(120.0, 200.0))),
+    );
+    fr.cells.rotate_left(3);
+    for (i, ch) in ['X', 'Y', 'Z'].into_iter().enumerate() {
+        fr.cells[7 + i][0].text = ch.into();
+    }
+    vt_pane::term::refresh_hashes(&mut fr);
+    for g in &mut fr.row_gens {
+        *g += 1;
+    }
+    let before = cache.row_builds;
+    cache.paint(&ctx, ui2.painter(), 1, st, 2, &args(&dracula(), &fr, 0.0));
+    assert_eq!(
+        cache.row_builds - before,
+        3,
+        "3-line scroll must rebuild only the 3 newly exposed rows"
+    );
+    drain(&ctx);
+}
+
+#[path = "atlas_tests.rs"]
+mod atlas_tests;

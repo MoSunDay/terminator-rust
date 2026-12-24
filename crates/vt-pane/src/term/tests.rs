@@ -4,6 +4,7 @@
 use super::*;
 use crate::task::{self, SessionOpts};
 use libghostty_vt::render::{CellIterator, RowIterator};
+use unicode_width::UnicodeWidthChar;
 
 type Iterators = (
     RenderState<'static>,
@@ -83,7 +84,7 @@ fn reference_cells(
         let mut text = String::new();
         let _ = cell.graphemes_utf8(&mut text);
         let mut data = CellData {
-            text,
+            text: text.into(),
             ..CellData::default()
         };
         data.fg = cell.fg_color().ok().flatten().map(Color::from);
@@ -198,7 +199,7 @@ fn clean_frame_does_no_row_work() {
     for (y, row) in frame.cells.iter_mut().enumerate() {
         for (x, cell) in row.iter_mut().enumerate() {
             *cell = CellData {
-                text: format!("{x}.{y}"),
+                text: format!("{x}.{y}").into(),
                 bold: true,
                 ..CellData::default()
             };

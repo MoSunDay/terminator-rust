@@ -3,6 +3,7 @@
 pub mod chrome;
 pub mod close_dialog;
 pub mod fonts;
+pub mod galley_cache;
 pub mod inspector;
 pub mod pane_header;
 pub mod style;

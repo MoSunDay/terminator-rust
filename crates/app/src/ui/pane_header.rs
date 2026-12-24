@@ -1,6 +1,7 @@
 //! Per-pane header strip: title, rename, badges, close button and the
 //! pane context menu.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use egui::{FontId, Id, Key, Rect, Sense, TextEdit, Ui, Vec2};
@@ -13,7 +14,7 @@ use crate::session_map::SessionMap;
 use crate::state::{
     effective_title, AppState, PaneAction, PaneDrag, PaneMeta, UiState, WindowState,
 };
-use crate::ui::chrome;
+use crate::ui::{chrome, galley_cache};
 
 /// None when the candidate manual title is acceptable: names must be
 /// unique (control-socket addressing), not digits-only (reserved for
@@ -52,21 +53,17 @@ pub fn show(
     sess: &mut SessionMap,
     uist: &mut UiState,
     pal: &Palette,
+    m: &chrome::Metrics,
+    galley_ep: galley_cache::ChromeEpoch,
     dirty: &mut bool,
 ) {
-    let m = chrome::metrics(st.settings.font_size);
     let focused = st
         .win()
         .and_then(|w| w.tree.tabs.get(tab))
         .is_some_and(|t| t.focused == pane);
     let meta = st.panes.get(&pane);
-    let osc = crate::session_map::osc_title(sess, pane);
     let exit = crate::session_map::exit_code(sess, pane);
     let reconnecting = crate::actions::reconnect::pending(sess, pane);
-    let title = match meta {
-        Some(m) => effective_title(m.manual_title.as_deref(), &osc, &m.kind),
-        None => "?".to_string(),
-    };
     let degraded = meta.is_some_and(|m| m.degraded);
 
     // Borderless window: the header strip doubles as a drag handle.
@@ -156,21 +153,26 @@ pub fn show(
     );
 
     // Badges (right of the title area, before the buttons).
-    let mut badges: Vec<String> = Vec::new();
+    let mut badges: [Option<Cow<'static, str>>; 2] = [None, None];
+    let mut badge_n = 0usize;
     if degraded {
-        badges.push("ssh".to_string());
+        badges[badge_n] = Some(Cow::Borrowed("ssh"));
+        badge_n += 1;
     }
     if reconnecting {
-        badges.push("reconnecting".to_string());
+        badges[badge_n] = Some(Cow::Borrowed("reconnecting"));
+        badge_n += 1;
     } else if let Some(code) = exit {
-        badges.push(format!("exit {code}"));
+        badges[badge_n] = Some(Cow::Owned(format!("exit {code}")));
+        badge_n += 1;
     }
 
     let btn_w = m.header_btn + 8.0 * m.s;
-    let badge_w = badges
+    let badge_w: f32 = badges[..badge_n]
         .iter()
+        .flatten()
         .map(|b| (26.0 + b.len() as f32 * 6.5) * m.s)
-        .sum::<f32>();
+        .sum();
     // Narrow panes (vertical split + wide badges at a big font size)
     // would push the title's right edge past its left: clamp so the
     // rect stays well-formed and centering holds.
@@ -237,7 +239,9 @@ pub fn show(
             wui.pane_edit_note = reason;
         }
         if let Some(note) = wui.pane_edit_note {
-            ui.painter().text(
+            galley_cache::paint_text_with_epoch(
+                ui.painter(),
+                galley_ep,
                 rect.left_bottom() + Vec2::new(8.0, 2.0),
                 egui::Align2::LEFT_TOP,
                 note,
@@ -253,32 +257,48 @@ pub fn show(
         } else {
             to_c32(colors::title_text(pal))
         };
-        ui.painter().text(
-            title_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            title.as_str(),
-            egui::FontId::monospace(m.title_font),
-            fg,
-        );
-        let mut x = title_rect.right() + 6.0;
-        for b in badges {
-            ui.painter().text(
-                egui::pos2(x, title_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                b.as_str(),
-                egui::FontId::monospace(m.badge_font),
-                to_c32(pal.bright[3]),
-            );
-            x += (26.0 + b.len() as f32 * 6.5) * m.s;
-        }
+        let title_painter = ui.painter().with_clip_rect(title_rect);
+        let mut edit_seed: Option<String> = None;
         let hit = ui.interact(
             title_rect,
             Id::new("pane_title").with(pane),
             egui::Sense::CLICK,
         );
-        if hit.double_clicked() {
+        let want_edit = hit.double_clicked();
+        crate::session_map::with_osc_title(sess, pane, |osc| {
+            let title: Cow<'_, str> = match st.panes.get(&pane) {
+                Some(pm) => effective_title(pm.manual_title.as_deref(), osc, &pm.kind),
+                None => Cow::Borrowed("?"),
+            };
+            galley_cache::paint_text_with_epoch(
+                &title_painter,
+                galley_ep,
+                title_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                title.as_ref(),
+                egui::FontId::monospace(m.title_font),
+                fg,
+            );
+            if want_edit {
+                edit_seed = Some(title.into_owned());
+            }
+        });
+        let mut x = title_rect.right() + 6.0;
+        for b in badges[..badge_n].iter().flatten() {
+            galley_cache::paint_text_with_epoch(
+                ui.painter(),
+                galley_ep,
+                egui::pos2(x, title_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                b.as_ref(),
+                egui::FontId::monospace(m.badge_font),
+                to_c32(pal.bright[3]),
+            );
+            x += (26.0 + b.len() as f32 * 6.5) * m.s;
+        }
+        if let Some(seed) = edit_seed {
             if let Some(w) = st.win_mut() {
-                w.ui.pane_edit = Some((pane, title));
+                w.ui.pane_edit = Some((pane, seed));
                 w.ui.pane_edit_note = None;
             }
         }
@@ -307,7 +327,9 @@ pub fn show(
         vis.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    ui.painter().text(
+    galley_cache::paint_text_with_epoch(
+        ui.painter(),
+        galley_ep,
         close_rect.center(),
         egui::Align2::CENTER_CENTER,
         "X",

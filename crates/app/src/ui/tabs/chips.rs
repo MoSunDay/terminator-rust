@@ -4,10 +4,11 @@
 //! overflow-span math and the paint loop laid out every chip label and
 //! re-scanned every tab's panes on their own.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Ui};
+use egui::{pos2, vec2, Align2, CornerRadius, FontId, Rect, Ui};
 use layout_tree::{PaneId, Tab};
 use theme::Palette;
 
@@ -16,6 +17,7 @@ use crate::render::colors::{self, to_c32};
 use crate::render::tokens;
 use crate::state::{self, AppState};
 use crate::ui::chrome::Metrics;
+use crate::ui::galley_cache;
 
 /// How long a pane-drag must hover another tab's chip before the active
 /// tab switches there (browser tab-drag dwell).
@@ -59,14 +61,27 @@ pub(super) fn measure(
     window_focused: bool,
     m: &Metrics,
 ) -> Vec<ChipInfo> {
-    let painter = ui.painter().clone();
+    let ctx = ui.ctx();
+    let ep = galley_cache::epoch(ctx);
     let count = st.win().map(|w| w.tree.tabs.len()).unwrap_or(0);
     let active_tab = st.win().map(|w| w.tree.active_tab).unwrap_or(0);
     let edit_anchor = st
         .win()
         .and_then(|w| w.ui.tab_edit.as_ref().map(|(a, _)| *a));
-    let mut infos = Vec::with_capacity(count);
+    let mut labels: Vec<Cow<'_, str>> = Vec::with_capacity(count);
     for i in 0..count {
+        if let Some(tab) = st.win().and_then(|w| w.tree.tabs.get(i)) {
+            labels.push(chip_label(tab));
+        }
+    }
+    let galleys = galley_cache::layout_batch_arc_with_epoch(
+        ctx,
+        ep,
+        FontId::proportional(m.chip_font),
+        &labels,
+    );
+    let mut infos = Vec::with_capacity(count);
+    for (i, galley_arc) in galleys.iter().enumerate() {
         let Some(tab) = st.win().and_then(|w| w.tree.tabs.get(i)) else {
             continue;
         };
@@ -77,15 +92,10 @@ pub(super) fn measure(
         // is the active tab of the focused window (the user sees it).
         let badged = !editing && attention::tab_needs_badge(tab, notices, selected, window_focused);
         let badge_w = if badged { 18.0 * m.s } else { 0.0 };
-        let label = chip_label(tab);
         let galley = if editing {
             None
         } else {
-            Some(painter.layout_no_wrap(
-                label.clone(),
-                FontId::proportional(m.chip_font),
-                Color32::PLACEHOLDER,
-            ))
+            Some(Arc::clone(galley_arc))
         };
         let width = match &galley {
             Some(g) => (m.chip_pad_x * 2.0 + g.size().x + m.close_w + badge_w).max(m.chip_min_w),
@@ -105,12 +115,12 @@ pub(super) fn measure(
 }
 
 /// Chip label: pane count suffix once the tab holds more than one pane.
-pub(super) fn chip_label(tab: &Tab) -> String {
+pub(super) fn chip_label(tab: &Tab) -> Cow<'_, str> {
     let panes = layout_tree::pane_count(&tab.root);
     if panes > 1 {
-        format!("{} [{}]", tab.title, panes)
+        Cow::Owned(format!("{} [{}]", tab.title, panes))
     } else {
-        tab.title.clone()
+        Cow::Borrowed(tab.title.as_str())
     }
 }
 
@@ -138,11 +148,7 @@ pub(super) fn ghost_chip(
         pos2(rect.right() - f32::from(tokens::R_MD) - 2.0, rect.bottom()),
     );
     painter.rect_filled(underline, 1.0, to_c32(pal.block_highlight));
-    let galley = painter.layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(m.chip_font),
-        egui::Color32::PLACEHOLDER,
-    );
+    let galley = galley_cache::layout_no_wrap(ui.ctx(), label, FontId::proportional(m.chip_font));
     let text_rect = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
     painter.galley(text_rect.min, galley, to_c32(pal.foreground));
 }

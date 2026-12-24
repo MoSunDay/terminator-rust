@@ -2482,8 +2482,8 @@ name = "oc-store"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rusqlite",
- "serde",
  "serde_json",
 ]
 
@@ -3644,7 +3644,6 @@ dependencies = [
  "libghostty-vt",
  "libghostty-vt-sys",
  "log",
- "theme",
  "unicode-width",
 ]
 

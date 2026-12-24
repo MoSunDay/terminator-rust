@@ -74,17 +74,63 @@ pub fn do_move_tab_to_window(
 /// [`drop_empty_window`]'s job - and so are the panes: sessions and
 /// PaneMeta are global by pane id, so both move/close decisions stay
 /// with the caller.
+/// Clear transient per-window UI state referencing any pane leaving this
+/// window (tab close, pane close, cross-window move, or migration out).
+pub(crate) fn clear_window_pane_refs(wui: &mut state::WindowUi, removed: &[PaneId]) {
+    if wui
+        .pane_edit
+        .as_ref()
+        .is_some_and(|(p, _)| removed.contains(p))
+    {
+        wui.pane_edit = None;
+        wui.pane_edit_note = None;
+    }
+    if wui.pane_drag.is_some_and(|pd| {
+        removed.contains(&pd.pane) || pd.target.is_some_and(|(t, _)| removed.contains(&t))
+    }) {
+        wui.pane_drag = None;
+    }
+    if wui.pointer_pane.is_some_and(|p| removed.contains(&p)) {
+        wui.pointer_pane = None;
+        wui.pointer_buttons = 0;
+        wui.pointer_last = None;
+    }
+    if wui.drag.is_some_and(|d| removed.contains(&d.pane)) {
+        wui.drag = None;
+    }
+    if wui
+        .link_press
+        .as_ref()
+        .is_some_and(|(p, _, _)| removed.contains(p))
+    {
+        wui.link_press = None;
+    }
+    if wui.wheel_pane.is_some_and(|p| removed.contains(&p)) {
+        wui.wheel_pane = None;
+        wui.wheel_rows = 0.0;
+    }
+    if wui.tab_drag.is_some_and(|td| removed.contains(&td.anchor)) {
+        wui.tab_drag = None;
+    }
+    if wui.close_dialog.is_some() {
+        wui.close_dialog = None;
+    }
+}
+
 pub(crate) fn take_tab(st: &mut AppState, wi: usize, idx: usize) -> Option<Tab> {
     let win = st.windows.get_mut(wi)?;
     if idx >= win.tree.tabs.len() {
         return None;
     }
     let tab = win.tree.tabs.remove(idx);
+    let mut moved = Vec::new();
+    layout_tree::pane_ids(&tab.root, &mut moved);
     if win.tree.active_tab > idx {
         win.tree.active_tab -= 1;
     }
     let WindowState { tree, ui: wui, .. } = win;
     tree.active_tab = tree.active_tab.min(tree.tabs.len().saturating_sub(1));
+    clear_window_pane_refs(wui, &moved);
     super::prune_tab_edit(tree, wui);
     Some(tab)
 }
@@ -176,20 +222,22 @@ pub fn do_move_tab_next_window(
         return;
     }
     if len == 1 {
-        crate::windows::spawn(st, sess, dirty);
-        let Some(dst) = st.windows.get(st.focus).map(|w| w.id) else {
-            return;
-        };
-        if !do_move_tab_to_window(st, dirty, anchor, dst) {
-            return;
+        // Create an empty destination window directly (avoiding spawning and
+        // immediately killing a throwaway login shell).
+        let id = st.next_window_id;
+        st.next_window_id += 1;
+        let mut tree = layout_tree::new_tree("");
+        layout_tree::close_tab(&mut tree, 0);
+        layout_tree::ensure_next_pane_id(&mut tree, st.next_pane_id);
+        st.windows.push(WindowState {
+            id,
+            tree,
+            ui: state::window_ui(),
+        });
+        if !do_move_tab_to_window(st, dirty, anchor, id) {
+            st.windows.pop();
         }
-        // The seed tab (index 0) served its purpose: close it through the
-        // regular path so its shell session terminates properly.
-        // do_close_tab acts on st.active, so aim it at the destination.
-        let saved_active = st.active;
-        st.active = st.focus;
-        super::do_close_tab(st, sess, ui, 0, dirty);
-        st.active = saved_active;
+        let _ = (sess, ui);
         return;
     }
     let dst = st.windows[(st.focus + 1) % len].id;

@@ -2,7 +2,7 @@
 
 use super::DropZone;
 use crate::rect::Axis;
-use crate::tree::{find_node_mut, Node, PaneId, MAX_RATIO, MIN_RATIO};
+use crate::tree::{clamp_ratio, find_node_mut, Node, PaneId};
 
 /// Re-splits the `target` leaf inside `root` so `pane` lands on the zone's
 /// side at `ratio`. Returns false when `target` is not a leaf of `root`.
@@ -35,7 +35,7 @@ pub(super) fn attach_next_to(
     };
     *node = Node::Split {
         axis,
-        ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
+        ratio: clamp_ratio(ratio),
         first: Box::new(first),
         second: Box::new(second),
     };

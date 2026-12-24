@@ -1,5 +1,10 @@
 //! Output shaping: wire structs -> exact bytes printed. Pure, so the CLI's
 //! look is unit-testable without a socket.
+//!
+//! Uses a two-pass zero-intermediate-allocation formatter that computes column
+//! widths directly from the input slice and writes into a single pre-sized
+//! `String` while sanitizing terminal control characters (`\n`, `\r`, `\t`,
+//! ESC, C0/C1 controls) in untrusted names/paths.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,44 +23,228 @@ const HEADER: [&str; 8] = [
     "EXIT",
 ];
 
-pub fn pane_table(panes: &[PaneInfo]) -> String {
-    render_table(&HEADER, &panes.iter().map(row_of).collect::<Vec<_>>())
-}
+const SPACES: &str = "                                                                ";
 
-/// Column table shared by `pane_table`/`instances_table`: header row plus
-/// data rows, every column padded to its widest cell (by chars).
-fn render_table(header: &[&str], data: &[Vec<String>]) -> String {
-    let mut rows: Vec<Vec<String>> = vec![header.iter().map(|h| (*h).to_string()).collect()];
-    rows.extend(data.iter().cloned());
-    let widths: Vec<usize> = (0..header.len())
-        // chars, not bytes: `{:<width$}` pads by chars, so a CJK/emoji
-        // name (3 bytes/char) would blow the column apart otherwise.
-        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
-        .collect();
-    let mut out = String::new();
-    for row in rows {
-        let line: Vec<String> = row
-            .iter()
-            .enumerate()
-            .map(|(c, cell)| format!("{cell:<width$}", width = widths[c]))
-            .collect();
-        out.push_str(line.join(" ").trim_end());
-        out.push('\n');
+#[inline]
+fn dec_len_u64(v: u64) -> usize {
+    if v < 10 {
+        1
+    } else if v < 100 {
+        2
+    } else if v < 1_000 {
+        3
+    } else if v < 10_000 {
+        4
+    } else if v < 100_000 {
+        5
+    } else if v < 1_000_000 {
+        6
+    } else if v < 10_000_000 {
+        7
+    } else if v < 100_000_000 {
+        8
+    } else if v < 1_000_000_000 {
+        9
+    } else if v < 10_000_000_000 {
+        10
+    } else {
+        let mut n = 11;
+        let mut x = v / 10_000_000_000;
+        while x >= 10 {
+            x /= 10;
+            n += 1;
+        }
+        n
     }
-    out
 }
 
-fn row_of(p: &PaneInfo) -> Vec<String> {
-    vec![
-        p.id.to_string(),
-        p.window.to_string(),
-        p.name.clone().unwrap_or_else(|| "-".into()),
-        p.kind.clone(),
-        format!("{}x{}", p.cols, p.rows),
-        p.pid.to_string(),
-        if p.alive { "yes".into() } else { "no".into() },
-        p.exit.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
-    ]
+#[inline]
+fn dec_len_i32(v: i32) -> usize {
+    if v < 0 {
+        1 + dec_len_u64(v.unsigned_abs() as u64)
+    } else {
+        dec_len_u64(v as u64)
+    }
+}
+
+const DEC_DIGITS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
+fn push_spaces_bytes(out: &mut Vec<u8>, mut n: usize) {
+    while n > 0 {
+        let chunk = n.min(SPACES.len());
+        out.extend_from_slice(&SPACES.as_bytes()[..chunk]);
+        n -= chunk;
+    }
+}
+
+#[inline]
+fn write_u64_bytes(out: &mut Vec<u8>, mut v: u64) -> usize {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while v >= 100 {
+        let rem = (v % 100) as usize * 2;
+        v /= 100;
+        i -= 2;
+        buf[i] = DEC_DIGITS[rem];
+        buf[i + 1] = DEC_DIGITS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        i -= 2;
+        buf[i] = DEC_DIGITS[rem];
+        buf[i + 1] = DEC_DIGITS[rem + 1];
+    } else {
+        i -= 1;
+        buf[i] = b'0' + (v as u8);
+    }
+    let slice = &buf[i..];
+    out.extend_from_slice(slice);
+    slice.len()
+}
+
+#[inline]
+fn write_i32_bytes(out: &mut Vec<u8>, v: i32) -> usize {
+    if v < 0 {
+        out.push(b'-');
+        1 + write_u64_bytes(out, v.unsigned_abs() as u64)
+    } else {
+        write_u64_bytes(out, v as u64)
+    }
+}
+
+#[inline]
+fn is_clean_ascii(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+#[inline]
+fn scan_cell_width(s: &str, all_clean_ascii: &mut bool) -> usize {
+    if is_clean_ascii(s) {
+        s.len()
+    } else {
+        *all_clean_ascii = false;
+        s.chars().count()
+    }
+}
+
+#[inline]
+fn push_sanitized_bytes(out: &mut Vec<u8>, s: &str) -> usize {
+    if is_clean_ascii(s) {
+        out.extend_from_slice(s.as_bytes());
+        return s.len();
+    }
+    let mut count = 0usize;
+    let mut utf8 = [0u8; 4];
+    for ch in s.chars() {
+        if ch.is_control() {
+            out.push(b' ');
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+        count += 1;
+    }
+    count
+}
+
+#[inline]
+fn write_padded_clean_ascii(out: &mut Vec<u8>, s: &str, width: usize, last: bool) {
+    out.extend_from_slice(s.as_bytes());
+    if !last {
+        push_spaces_bytes(out, width.saturating_sub(s.len()) + 1);
+    }
+}
+
+#[inline]
+fn write_padded_str(out: &mut Vec<u8>, s: &str, width: usize, last: bool, clean_ascii: bool) {
+    if clean_ascii {
+        write_padded_clean_ascii(out, s, width, last);
+    } else {
+        let len = push_sanitized_bytes(out, s);
+        if !last {
+            push_spaces_bytes(out, width.saturating_sub(len) + 1);
+        }
+    }
+}
+
+#[inline]
+fn write_padded_u64(out: &mut Vec<u8>, v: u64, width: usize, last: bool) {
+    let len = write_u64_bytes(out, v);
+    if !last {
+        push_spaces_bytes(out, width.saturating_sub(len) + 1);
+    }
+}
+
+#[inline]
+fn write_padded_i32(out: &mut Vec<u8>, v: i32, width: usize, last: bool) {
+    let len = write_i32_bytes(out, v);
+    if !last {
+        push_spaces_bytes(out, width.saturating_sub(len) + 1);
+    }
+}
+
+pub fn pane_table(panes: &[PaneInfo]) -> String {
+    let mut widths: [usize; 8] = std::array::from_fn(|i| HEADER[i].len());
+    let mut all_clean_ascii = true;
+    for p in panes {
+        widths[0] = widths[0].max(dec_len_u64(p.id));
+        widths[1] = widths[1].max(dec_len_u64(p.window));
+        widths[2] = widths[2].max(
+            p.name
+                .as_deref()
+                .map_or(1, |s| scan_cell_width(s, &mut all_clean_ascii)),
+        );
+        widths[3] = widths[3].max(scan_cell_width(&p.kind, &mut all_clean_ascii));
+        widths[4] = widths[4].max(dec_len_u64(p.cols as u64) + 1 + dec_len_u64(p.rows as u64));
+        widths[5] = widths[5].max(dec_len_i32(p.pid));
+        widths[6] = widths[6].max(if p.alive { 3 } else { 2 });
+        widths[7] = widths[7].max(p.exit.map_or(1, dec_len_i32));
+    }
+
+    let row_cap: usize = widths.iter().sum::<usize>() + widths.len() + 8;
+    let mut out = Vec::with_capacity(row_cap.saturating_mul(panes.len() + 1));
+
+    for (c, &h) in HEADER.iter().enumerate() {
+        write_padded_clean_ascii(&mut out, h, widths[c], c + 1 == HEADER.len());
+    }
+    out.push(b'\n');
+
+    for p in panes {
+        write_padded_u64(&mut out, p.id, widths[0], false);
+        write_padded_u64(&mut out, p.window, widths[1], false);
+        write_padded_str(
+            &mut out,
+            p.name.as_deref().unwrap_or("-"),
+            widths[2],
+            false,
+            all_clean_ascii,
+        );
+        write_padded_str(&mut out, &p.kind, widths[3], false, all_clean_ascii);
+        let cw = write_u64_bytes(&mut out, p.cols as u64);
+        out.push(b'x');
+        let rw = write_u64_bytes(&mut out, p.rows as u64);
+        push_spaces_bytes(&mut out, widths[4].saturating_sub(cw + 1 + rw) + 1);
+        write_padded_i32(&mut out, p.pid, widths[5], false);
+        write_padded_clean_ascii(
+            &mut out,
+            if p.alive { "yes" } else { "no" },
+            widths[6],
+            false,
+        );
+        match p.exit {
+            Some(code) => {
+                let _ = write_i32_bytes(&mut out, code);
+            }
+            None => out.push(b'-'),
+        }
+        out.push(b'\n');
+    }
+    // SAFETY: every byte appended came from valid UTF-8 strings or ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn pane_json(panes: &[PaneInfo]) -> String {
@@ -117,19 +306,36 @@ pub fn instance_row(path: &Path, answer: Option<&Response>) -> InstanceRow {
 const INSTANCE_HEADER: [&str; 5] = ["SOCKET", "PANES", "WINDOWS", "PID", "ALIVE"];
 
 pub fn instances_table(rows: &[InstanceRow]) -> String {
-    let data: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            vec![
-                r.socket.clone(),
-                r.panes.to_string(),
-                r.windows.to_string(),
-                r.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                if r.alive { "yes".into() } else { "no".into() },
-            ]
-        })
-        .collect();
-    render_table(&INSTANCE_HEADER, &data)
+    let mut widths: [usize; 5] = std::array::from_fn(|i| INSTANCE_HEADER[i].len());
+    let mut all_clean_ascii = true;
+    for r in rows {
+        widths[0] = widths[0].max(scan_cell_width(&r.socket, &mut all_clean_ascii));
+        widths[1] = widths[1].max(dec_len_u64(r.panes as u64));
+        widths[2] = widths[2].max(dec_len_u64(r.windows as u64));
+        widths[3] = widths[3].max(r.pid.map_or(1, |p| dec_len_u64(p as u64)));
+        widths[4] = widths[4].max(if r.alive { 3 } else { 2 });
+    }
+
+    let row_cap: usize = widths.iter().sum::<usize>() + widths.len() + 8;
+    let mut out = Vec::with_capacity(row_cap.saturating_mul(rows.len() + 1));
+
+    for (c, &h) in INSTANCE_HEADER.iter().enumerate() {
+        write_padded_clean_ascii(&mut out, h, widths[c], c + 1 == INSTANCE_HEADER.len());
+    }
+    out.push(b'\n');
+
+    for r in rows {
+        write_padded_str(&mut out, &r.socket, widths[0], false, all_clean_ascii);
+        write_padded_u64(&mut out, r.panes as u64, widths[1], false);
+        write_padded_u64(&mut out, r.windows as u64, widths[2], false);
+        match r.pid {
+            Some(pid) => write_padded_u64(&mut out, pid as u64, widths[3], false),
+            None => write_padded_clean_ascii(&mut out, "-", widths[3], false),
+        }
+        out.extend_from_slice(if r.alive { b"yes\n" } else { b"no\n" });
+    }
+    // SAFETY: every byte appended came from valid UTF-8 strings or ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn instances_json(rows: &[InstanceRow]) -> String {
@@ -174,8 +380,6 @@ mod tests {
         let table = pane_table(&[pane()]);
         let mut lines = table.lines();
         let header = lines.next().unwrap();
-        // widths: ID 2, WIN 3, NAME 9 (agent-one), KIND 5, COLSxROWS 9,
-        // PID 4, ALIVE 5, EXIT 1 (-)
         assert_eq!(header, "ID WIN NAME      KIND  COLSxROWS PID  ALIVE EXIT");
         let row = lines.next().unwrap();
         assert_eq!(row, "7  2   agent-one local 120x40    4242 yes   -");
@@ -190,29 +394,37 @@ mod tests {
         p.exit = Some(127);
         let out = pane_table(&[p]);
         assert!(out.contains(" - "), "name dash: {out}");
-        // "no" pads to ALIVE-width 5, then the column gap: 4 spaces to 127.
         assert!(out.contains("no    127"), "alive/exit: {out}");
+    }
+
+    #[test]
+    fn table_sanitizes_control_characters() {
+        let mut p = pane();
+        p.name = Some("a\nb\x1bc".into());
+        let out = pane_table(&[p]);
+        assert_eq!(
+            out.lines().count(),
+            2,
+            "newlines must not forge rows: {out:?}"
+        );
+        assert!(!out.contains('\x1b'), "ESC must be sanitized: {out:?}");
     }
 
     #[test]
     fn table_widths_count_chars_not_bytes() {
         let mut cjk = pane();
-        cjk.name = Some("汉字测试".into()); // 4 chars, 12 bytes
+        cjk.name = Some("汉字测试".into());
         let table = pane_table(&[pane(), cjk]);
         let mut lines = table.lines();
         let _header = lines.next().unwrap();
         let ascii_row = lines.next().unwrap();
         let cjk_row = lines.next().unwrap();
-        // NAME width = max(4, 9, 4 chars) = 9: the CJK name field pads to
-        // 9 chars (4 han + 5 spaces). Byte-width (12) would push its KIND
-        // column 3 chars right of the ASCII row's.
         let kind_at = |s: &str| {
             s.match_indices("local")
                 .next()
                 .map(|(i, _)| s[..i].chars().count())
         };
         assert_eq!(kind_at(ascii_row), kind_at(cjk_row));
-        // 4 han chars padded to the 9-char NAME width + 1 column separator.
         assert!(cjk_row.contains("汉字测试      local"), "{cjk_row}");
     }
 
@@ -265,7 +477,6 @@ mod tests {
         assert_eq!(row.windows, 2, "windows 2 and 3, distinct");
         assert!(row.alive);
 
-        // dead answer and window 0 (unknown) exclusion
         let mut stale = pane();
         stale.window = 0;
         let zero = Response::List { panes: vec![stale] };

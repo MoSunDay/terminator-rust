@@ -23,7 +23,7 @@ use self::chips::{
 pub fn bar(ui: &mut Ui, d: &mut Data) {
     let pal = colors::palette_of(&d.st.theme_name);
     let m = chrome::metrics(d.st.settings.font_size);
-    tab_row(ui, d, &pal, &m);
+    tab_row(ui, d, pal, &m);
 }
 
 fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
@@ -42,7 +42,12 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
     // Sense::CLICK | DRAG (not Sense::click_and_drag): the FOCUSABLE bit
     // would let a bare Tab hand keyboard focus to the chrome and swallow
     // all pane keys (egui 0.36 Sense::click* constructors are focusable).
-    let drag = ui.interact(row, Id::new("chrome_drag"), Sense::CLICK | Sense::DRAG);
+    let win_id = d.st.win().map(|w| w.id).unwrap_or(0);
+    let drag = ui.interact(
+        row,
+        Id::new("chrome_drag").with(win_id),
+        Sense::CLICK | Sense::DRAG,
+    );
     if drag.double_clicked() {
         tabs_widgets::send_toggle_enlarge(ui.ctx());
     } else if !chip_reorder {
@@ -89,12 +94,11 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
     let total_w = flow - if spans.is_empty() { 0.0 } else { m.chip_gap };
     let strip = Rect::from_min_max(
         pos2(row.left(), row.top() + m.row_inset),
-        pos2(row.right() - m.reserve, row.bottom()),
+        pos2((row.right() - m.reserve).max(row.left()), row.bottom()),
     );
     // Cross-window tab drags: publish this window's strip in SCREEN
     // points every pass (strip_hit consumes it while a chip drag is
     // live), and tint this strip when ANOTHER window's drag hovers it.
-    let win_id = d.st.win().map(|w| w.id).unwrap_or(0);
     xdrag::publish(ui, d, strip);
     if d.ui.xdrag.as_ref().and_then(|x| x.over) == Some(win_id) {
         xdrag::paint_strip_tint(ui, pal, strip);
@@ -241,7 +245,7 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
             // all keep working next to the reorder drag.
             let resp = ui.interact(
                 vrect,
-                Id::new("tab_chip").with(i),
+                Id::new("tab_chip").with(win_id).with(i),
                 Sense::CLICK | Sense::DRAG,
             );
             // Chrome behavior: a drag also selects the tab. The latch is
@@ -317,7 +321,11 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
                 pos2(vrect.right() - m.close_w * 0.5, vrect.center().y),
                 vec2(m.close_btn, m.close_btn),
             );
-            let close_resp = ui.interact(close_rect, Id::new("tab_close").with(i), Sense::CLICK);
+            let close_resp = ui.interact(
+                close_rect,
+                Id::new("tab_close").with(win_id).with(i),
+                Sense::CLICK,
+            );
             if selected || resp.hovered() || close_resp.hovered() {
                 let xcol = if selected {
                     to_c32(pal.foreground)

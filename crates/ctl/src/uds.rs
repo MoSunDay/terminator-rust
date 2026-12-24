@@ -2,6 +2,8 @@
 //! newline-terminated JSON request, read exactly one line back.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,10 +38,130 @@ pub fn request_flagged(flag: Option<&str>, req: &Request, timeout: Duration) -> 
     }
 }
 
+/// Connect to a Unix domain socket with a bounded timeout so a wedged server
+/// with a full listen backlog never hangs `terminator-ctl` indefinitely.
+fn connect_timeout(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    {
+        addr.sun_len = addr_len as u8;
+    }
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Wrap immediately in OwnedFd so every early return closes cleanly.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+        }
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        let in_progress = matches!(err.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR))
+            || err.kind() == std::io::ErrorKind::WouldBlock;
+        if !in_progress {
+            return Err(err);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timed out",
+                ));
+            }
+            let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            pfd.revents = 0;
+            let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if prc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timed out",
+                ));
+            }
+            if prc < 0 {
+                let perr = std::io::Error::last_os_error();
+                if perr.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(perr);
+            }
+            break;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut opt_len,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if so_err != 0 {
+            return Err(std::io::Error::from_raw_os_error(so_err));
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "unix socket connect failed",
+            ));
+        }
+    }
+    // Restore blocking mode so standard read/write timeouts apply cleanly.
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    Ok(UnixStream::from(owned))
+}
+
 /// [`request`] against an explicit socket path (`--socket`, `migrate`
 /// targets, `instances` probes): same wire behavior, caller-chosen endpoint.
 pub fn request_at(path: &Path, req: &Request, timeout: Duration) -> Result<Response> {
-    let mut stream = UnixStream::connect(path).with_context(|| {
+    let mut stream = connect_timeout(path, timeout).with_context(|| {
         format!(
             "cannot connect to terminator-rust (app running?) at {}",
             path.display()
@@ -51,24 +173,25 @@ pub fn request_at(path: &Path, req: &Request, timeout: Duration) -> Result<Respo
     let mut line = serde_json::to_string(req).context("encode request")?;
     line.push('\n');
     stream.write_all(line.as_bytes()).context("write request")?;
-    let mut buf = String::new();
-    // Bound the read itself: a hostile/buggy server must not be able to
-    // buffer unbounded bytes into memory before the cap is checked.
+    let mut raw = Vec::new();
+    // Byte-based cap BEFORE UTF-8 decoding so a multi-byte char crossing
+    // MAX_LINE is reported as oversized rather than invalid UTF-8.
     let n = BufReader::new(stream)
         .take(MAX_LINE.saturating_add(1) as u64)
-        .read_line(&mut buf)
+        .read_until(b'\n', &mut raw)
         .context("read response")?;
     if n == 0 {
         anyhow::bail!("app closed the connection");
     }
-    if buf.len() > MAX_LINE {
+    if raw.len() > MAX_LINE {
         anyhow::bail!(
             "oversized response line ({} bytes > {})",
-            buf.len(),
+            raw.len(),
             MAX_LINE
         );
     }
-    decode_response(&buf)
+    let buf = std::str::from_utf8(&raw).context("response is not valid UTF-8")?;
+    decode_response(buf)
 }
 
 /// Shared tail of [`request`]/[`request_flagged`]: a resolved-but-missing
@@ -85,10 +208,10 @@ fn request_via(path: Option<PathBuf>, req: &Request, timeout: Duration) -> Resul
 }
 
 /// Sibling instance sockets (`ipc*.sock`) in the runtime dir, sorted, no
-/// liveness probing (see [`probe`]). This is the `instances` roster and the
-/// `--to` target vocabulary for `migrate`.
+/// liveness probing (see [`probe`]). Read-only: never creates the runtime dir.
 pub fn discover() -> Vec<PathBuf> {
-    ipc_proto::migrate::discover_sockets(&paths::runtime_dir(), None)
+    let dir = paths::runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"));
+    ipc_proto::migrate::discover_sockets(&dir, None)
 }
 
 /// Liveness probe budget per discovered socket: short enough that a dir of

@@ -89,7 +89,7 @@ pub fn show(ctx: &egui::Context, d: &mut Data, idx: usize) {
             ui.set_max_width(330.0 * m.s);
             ui.label(egui::RichText::new(title).strong());
             ui.add_space(4.0 * m.s);
-            ui.label(egui::RichText::new(hint).color(colors::to_c32(colors::title_text(&pal))));
+            ui.label(egui::RichText::new(hint).color(colors::to_c32(colors::title_text(pal))));
             ui.add_space(10.0 * m.s);
             let mut quit = false;
             let mut cancel = false;

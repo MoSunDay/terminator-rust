@@ -50,26 +50,32 @@ pub fn rect_center(r: Rect) -> (f32, f32) {
 /// `ratio` of the total length. No divider gap is reserved.
 /// `ratio` outside `0.0..=1.0` is clamped.
 pub fn split_rect(r: Rect, axis: Axis, ratio: f32) -> (Rect, Rect) {
-    let ratio = ratio.clamp(0.0, 1.0);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     match axis {
         Axis::Horizontal => {
-            let first_h = r.h * ratio;
+            let h = r.h.max(0.0);
+            let first_h = h * ratio;
             (
                 Rect { h: first_h, ..r },
                 Rect {
                     y: r.y + first_h,
-                    h: r.h - first_h,
+                    h: (h - first_h).max(0.0),
                     ..r
                 },
             )
         }
         Axis::Vertical => {
-            let first_w = r.w * ratio;
+            let w = r.w.max(0.0);
+            let first_w = w * ratio;
             (
                 Rect { w: first_w, ..r },
                 Rect {
                     x: r.x + first_w,
-                    w: r.w - first_w,
+                    w: (w - first_w).max(0.0),
                     ..r
                 },
             )
@@ -80,31 +86,39 @@ pub fn split_rect(r: Rect, axis: Axis, ratio: f32) -> (Rect, Rect) {
 /// Like [`split_rect`], but reserves a `gap`-thick divider between the
 /// halves: `first` gets `ratio * (len - gap)`, the divider occupies the
 /// sliver in between and `second` gets the remainder. Lengths never drop
-/// below zero.
+/// below zero and `second`'s origin never escapes past `r`'s far edge.
 pub fn split_rect_gapped(r: Rect, axis: Axis, ratio: f32, gap: f32) -> (Rect, Rect) {
-    let ratio = ratio.clamp(0.0, 1.0);
-    let gap = gap.max(0.0);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
     match axis {
         Axis::Horizontal => {
-            let usable = (r.h - gap).max(0.0);
+            let h = r.h.max(0.0);
+            let usable = (h - gap).max(0.0);
             let first_h = usable * ratio;
+            let second_y = (r.y + first_h + gap).min(r.y + h);
             (
                 Rect { h: first_h, ..r },
                 Rect {
-                    y: r.y + first_h + gap,
-                    h: (r.h - first_h - gap).max(0.0),
+                    y: second_y,
+                    h: (h - first_h - gap).max(0.0),
                     ..r
                 },
             )
         }
         Axis::Vertical => {
-            let usable = (r.w - gap).max(0.0);
+            let w = r.w.max(0.0);
+            let usable = (w - gap).max(0.0);
             let first_w = usable * ratio;
+            let second_x = (r.x + first_w + gap).min(r.x + w);
             (
                 Rect { w: first_w, ..r },
                 Rect {
-                    x: r.x + first_w + gap,
-                    w: (r.w - first_w - gap).max(0.0),
+                    x: second_x,
+                    w: (w - first_w - gap).max(0.0),
                     ..r
                 },
             )
@@ -256,5 +270,20 @@ mod tests {
         assert!(!near_divider(3.0, 12.0, Axis::Horizontal, 10.5, 1.0));
         assert!(near_divider(7.0, 42.0, Axis::Vertical, 6.5, 1.0));
         assert!(!near_divider(5.0, 42.0, Axis::Vertical, 6.5, 1.0));
+    }
+
+    #[test]
+    fn gapped_split_clamps_origin_and_nan() {
+        let tiny = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 3.0,
+            h: 2.0,
+        };
+        let (a, b) = split_rect_gapped(tiny, Axis::Horizontal, f32::NAN, 6.0);
+        assert!(a.h == 0.0 && b.h == 0.0);
+        assert!(b.y <= tiny.y + tiny.h, "second.y={} escaped rect", b.y);
+        let (a, b) = split_rect_gapped(tiny, Axis::Vertical, f32::NAN, f32::NAN);
+        assert!(close(a.w, 1.5) && close(b.w, 1.5));
     }
 }

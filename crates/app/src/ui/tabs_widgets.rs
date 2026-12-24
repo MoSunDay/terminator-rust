@@ -16,6 +16,7 @@ use crate::render::tokens;
 use crate::session_map::SessionMap;
 use crate::state::AppState;
 use crate::ui::chrome::Metrics;
+use crate::ui::galley_cache;
 
 /// Chrome text color helper (dimmed).
 pub fn dim_text(pal: &Palette) -> Color32 {
@@ -55,17 +56,17 @@ pub fn close_glyph(p: &Painter, rect: Rect, hovered: bool, pal: &Palette, col: C
 
 /// Corner brackets marking the zoomed (single-pane) view.
 pub fn corner_brackets(p: &Painter, c: Pos2, color: Color32, s: f32) {
-    let s = 4.5 * s; // half cell
+    let half = 4.5 * s; // half cell
     let l = 3.0 * s; // arm length
     let st = Stroke::new(1.5 * s, color);
     let corner = |px: f32, py: f32, dx: f32, dy: f32| {
         p.line_segment([pos2(px, py + dy * l), pos2(px, py)], st);
         p.line_segment([pos2(px, py), pos2(px + dx * l, py)], st);
     };
-    corner(c.x - s, c.y - s, 1.0, 1.0); // top-left
-    corner(c.x + s, c.y - s, -1.0, 1.0); // top-right
-    corner(c.x - s, c.y + s, 1.0, -1.0); // bottom-left
-    corner(c.x + s, c.y + s, -1.0, -1.0); // bottom-right
+    corner(c.x - half, c.y - half, 1.0, 1.0); // top-left
+    corner(c.x + half, c.y - half, -1.0, 1.0); // top-right
+    corner(c.x - half, c.y + half, 1.0, -1.0); // bottom-left
+    corner(c.x + half, c.y + half, -1.0, -1.0); // bottom-right
 }
 
 /// Two small outlined panes along the split axis.
@@ -127,12 +128,13 @@ pub fn trailing_buttons(
         )
     };
 
+    let win_id = st.win().map(|w| w.id).unwrap_or(0);
     let rect = cell(0);
-    let resp = ui.interact(rect, Id::new("chrome_newtab"), Sense::CLICK);
+    let resp = ui.interact(rect, Id::new("chrome_newtab").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         rect,
-        Id::new("chrome_newtab"),
+        Id::new("chrome_newtab_h").with(win_id),
         resp.hovered(),
         pal,
         tokens::R_SM,
@@ -153,11 +155,11 @@ pub fn trailing_buttons(
     resp.on_hover_text("New tab (Ctrl+Shift+T)");
 
     let rect = cell(1);
-    let resp = ui.interact(rect, Id::new("chrome_splitv"), Sense::CLICK);
+    let resp = ui.interact(rect, Id::new("chrome_splitv").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         rect,
-        Id::new("chrome_splitv"),
+        Id::new("chrome_splitv_h").with(win_id),
         resp.hovered(),
         pal,
         tokens::R_SM,
@@ -182,11 +184,11 @@ pub fn trailing_buttons(
     resp.on_hover_text("Split left / right (Ctrl+Shift+E)");
 
     let rect = cell(2);
-    let resp = ui.interact(rect, Id::new("chrome_splith"), Sense::CLICK);
+    let resp = ui.interact(rect, Id::new("chrome_splith").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         rect,
-        Id::new("chrome_splith"),
+        Id::new("chrome_splith_h").with(win_id),
         resp.hovered(),
         pal,
         tokens::R_SM,
@@ -265,13 +267,14 @@ pub fn edge_cells(ui: &mut Ui, row_right: f32, st: &mut AppState, m: &Metrics) {
     );
     let painter = ui.painter().clone();
 
-    let zoom = ui.interact(zoom_rect, Id::new("chrome_zoom"), Sense::CLICK);
+    let win_id = st.win().map(|w| w.id).unwrap_or(0);
+    let zoom = ui.interact(zoom_rect, Id::new("chrome_zoom").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         zoom_rect,
-        Id::new("chrome_zoom_h"),
+        Id::new("chrome_zoom_h").with(win_id),
         zoom.hovered(),
-        &pal,
+        pal,
         tokens::R_MD,
     );
     // Quiet accent hint when idle; full accent once zoomed.
@@ -288,22 +291,27 @@ pub fn edge_cells(ui: &mut Ui, row_right: f32, st: &mut AppState, m: &Metrics) {
     }
     zoom.on_hover_text("Zoom focused pane (Ctrl+Shift+F)");
 
-    let insp = ui.interact(insp_rect, Id::new("chrome_inspector"), Sense::CLICK);
+    let insp = ui.interact(
+        insp_rect,
+        Id::new("chrome_inspector").with(win_id),
+        Sense::CLICK,
+    );
     hover_fill(
         ui,
         insp_rect,
-        Id::new("chrome_inspector_h"),
+        Id::new("chrome_inspector_h").with(win_id),
         insp.hovered(),
-        &pal,
+        pal,
         tokens::R_MD,
     );
     // Per-window flag: the panel opens in the window that clicked.
     let insp_col = if st.win().is_some_and(|w| w.ui.inspector) {
         to_c32(pal.block_highlight)
     } else {
-        dim_text(&pal)
+        dim_text(pal)
     };
-    painter.text(
+    galley_cache::paint_text(
+        &painter,
         insp_rect.center(),
         Align2::CENTER_CENTER,
         "i",
@@ -324,16 +332,16 @@ pub fn edge_cells(ui: &mut Ui, row_right: f32, st: &mut AppState, m: &Metrics) {
         to_c32(if hovered {
             pal.foreground
         } else {
-            colors::title_text(&pal)
+            colors::title_text(pal)
         })
     };
-    let min = ui.interact(min_rect, Id::new("chrome_min"), Sense::CLICK);
+    let min = ui.interact(min_rect, Id::new("chrome_min").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         min_rect,
-        Id::new("chrome_min_h"),
+        Id::new("chrome_min_h").with(win_id),
         min.hovered(),
-        &pal,
+        pal,
         tokens::R_MD,
     );
     let c = min_rect.center();
@@ -351,13 +359,13 @@ pub fn edge_cells(ui: &mut Ui, row_right: f32, st: &mut AppState, m: &Metrics) {
     // Maximize / restore: single square when normal, two offset squares
     // when enlarged.
     let enlarged = window_enlarged(ui.ctx());
-    let max = ui.interact(max_rect, Id::new("chrome_max"), Sense::CLICK);
+    let max = ui.interact(max_rect, Id::new("chrome_max").with(win_id), Sense::CLICK);
     hover_fill(
         ui,
         max_rect,
-        Id::new("chrome_max_h"),
+        Id::new("chrome_max_h").with(win_id),
         max.hovered(),
-        &pal,
+        pal,
         tokens::R_MD,
     );
     let stroke = Stroke::new(1.4 * m.s, min_col(max.hovered()));
@@ -399,29 +407,33 @@ pub fn edge_cells(ui: &mut Ui, row_right: f32, st: &mut AppState, m: &Metrics) {
     // here - the modal owns the second step, and while it is up it is the
     // top layer, so a second press on this cell never reaches it.
     let dialog_open = st.win().is_some_and(|w| w.ui.close_dialog.is_some());
-    let close = ui.interact(close_rect, Id::new("chrome_close"), Sense::CLICK);
+    let close = ui.interact(
+        close_rect,
+        Id::new("chrome_close").with(win_id),
+        Sense::CLICK,
+    );
     if dialog_open {
         ui.painter().rect_filled(
             close_rect,
             CornerRadius::same(tokens::R_MD),
-            to_c32(colors::chrome_hover(&pal)),
+            to_c32(colors::chrome_hover(pal)),
         );
     } else {
         hover_fill(
             ui,
             close_rect,
-            Id::new("chrome_close_h"),
+            Id::new("chrome_close_h").with(win_id),
             close.hovered(),
-            &pal,
+            pal,
             tokens::R_MD,
         );
     }
     let close_col = if dialog_open || close.hovered() {
         to_c32(pal.normal[1])
     } else {
-        dim_text(&pal)
+        dim_text(pal)
     };
-    close_glyph(&painter, close_rect.shrink(2.0), false, &pal, close_col);
+    close_glyph(&painter, close_rect.shrink(2.0), false, pal, close_col);
     if close.clicked() {
         if let Some(w) = st.win_mut() {
             w.ui.close_dialog = Some(crate::state::CloseDialog::Quit);

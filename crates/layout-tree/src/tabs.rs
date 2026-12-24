@@ -2,7 +2,7 @@
 //! allocating pane ids, closing panes/tabs, reordering tabs and empty
 //! trees.
 
-use crate::tree::{contains_pane, pane_ids, sorted_pane_ids, LayoutTree, Node, PaneId, Tab};
+use crate::tree::{LayoutTree, Node, PaneId, Tab};
 
 /// Creates a fresh layout with a single tab holding a single pane (id 1,
 /// focused) and makes it the active tab.
@@ -80,21 +80,19 @@ pub fn close_tab(tree: &mut LayoutTree, tab: usize) {
 
 /// Reorders tabs: moves the tab at `from` to index `to`. Returns `false`
 /// (tree unchanged) when either index is out of range or they are equal.
-/// The active tab stays the SAME tab (identity = its lowest pane id, unique
-/// across the whole tree), not the same index.
+/// The active tab stays the SAME tab via O(1) index arithmetic (zero alloc).
 pub fn move_tab(tree: &mut LayoutTree, from: usize, to: usize) -> bool {
     if from == to || from >= tree.tabs.len() || to >= tree.tabs.len() {
         return false;
     }
-    let anchor = sorted_pane_ids(&tree.tabs[tree.active_tab].root)
-        .first()
-        .copied();
     let tab = tree.tabs.remove(from);
     tree.tabs.insert(to, tab);
-    if let Some(id) = anchor {
-        if let Some(idx) = tree.tabs.iter().position(|t| contains_pane(&t.root, id)) {
-            tree.active_tab = idx;
-        }
+    if tree.active_tab == from {
+        tree.active_tab = to;
+    } else if from < tree.active_tab && tree.active_tab <= to {
+        tree.active_tab -= 1;
+    } else if to <= tree.active_tab && tree.active_tab < from {
+        tree.active_tab += 1;
     }
     true
 }
@@ -107,75 +105,113 @@ pub fn move_tab(tree: &mut LayoutTree, from: usize, to: usize) -> bool {
 ///
 /// Returns `Some(())` on success, `None` (tree unchanged) when the tab index
 /// or pane id is invalid.
-pub fn close_pane(tree: &mut LayoutTree, tab: usize, pane: PaneId) -> Option<()> {
-    let t = tree.tabs.get(tab)?;
-    if !contains_pane(&t.root, pane) {
-        return None;
-    }
-    let mut remaining = Vec::new();
-    pane_ids(&t.root, &mut remaining);
-    remaining.retain(|&id| id != pane);
-    // Placeholder; overwritten by the match below in either branch.
-    let old_root = std::mem::replace(&mut tree.tabs[tab].root, Node::Pane { id: pane });
-    match remove_pane_node(old_root, pane) {
-        Some(new_root) => {
-            tree.tabs[tab].root = new_root;
-            let focus = remaining
-                .iter()
-                .copied()
-                .filter(|&id| id < pane)
-                .max()
-                .or_else(|| remaining.iter().copied().min());
-            if let Some(id) = focus {
-                tree.tabs[tab].focused = id;
+/// Zero-allocation fallback focus finder: returns the largest pane id `< closed`
+/// in `node`, or the smallest remaining pane id if none is smaller.
+fn fallback_focus(node: &Node, closed: PaneId) -> Option<PaneId> {
+    fn walk(
+        node: &Node,
+        closed: PaneId,
+        max_below: &mut Option<PaneId>,
+        min_any: &mut Option<PaneId>,
+    ) {
+        match node {
+            Node::Pane { id } => {
+                let id = *id;
+                if id < closed {
+                    *max_below = Some(max_below.map_or(id, |cur| cur.max(id)));
+                }
+                *min_any = Some(min_any.map_or(id, |cur| cur.min(id)));
+            }
+            Node::Split { first, second, .. } => {
+                walk(first, closed, max_below, min_any);
+                walk(second, closed, max_below, min_any);
             }
         }
-        None => close_tab(tree, tab),
     }
-    Some(())
+    let mut max_below = None;
+    let mut min_any = None;
+    walk(node, closed, &mut max_below, &mut min_any);
+    max_below.or(min_any)
 }
 
-/// Removes `pane` from `node` by value, replacing a split that lost a child
-/// with the surviving child. `None` means the subtree is now empty.
-/// Also used to detach panes for moves (see [`crate::movepane`]).
-pub(crate) fn remove_pane_node(node: Node, pane: PaneId) -> Option<Node> {
+pub fn close_pane(tree: &mut LayoutTree, tab: usize, pane: PaneId) -> Option<()> {
+    if tab >= tree.tabs.len() {
+        return None;
+    }
+    // Placeholder; overwritten by the match below in every branch.
+    let old_root = std::mem::replace(&mut tree.tabs[tab].root, Node::Pane { id: pane });
+    match remove_pane_rec(old_root, pane) {
+        RemoveOutcome::Unchanged(restored) => {
+            tree.tabs[tab].root = restored;
+            None
+        }
+        RemoveOutcome::Removed(Some(new_root)) => {
+            if let Some(id) = fallback_focus(&new_root, pane) {
+                tree.tabs[tab].focused = id;
+            }
+            tree.tabs[tab].root = new_root;
+            Some(())
+        }
+        RemoveOutcome::Removed(None) => {
+            close_tab(tree, tab);
+            Some(())
+        }
+    }
+}
+
+enum RemoveOutcome {
+    Removed(Option<Node>),
+    Unchanged(Node),
+}
+
+fn remove_pane_rec(node: Node, pane: PaneId) -> RemoveOutcome {
     match node {
-        Node::Pane { id } => (id != pane).then_some(node),
+        Node::Pane { id } => {
+            if id == pane {
+                RemoveOutcome::Removed(None)
+            } else {
+                RemoveOutcome::Unchanged(node)
+            }
+        }
         Node::Split {
             axis,
             ratio,
             first,
             second,
-        } => {
-            if contains_pane(&first, pane) {
-                match remove_pane_node(*first, pane) {
-                    Some(f) => Some(Node::Split {
-                        axis,
-                        ratio,
-                        first: Box::new(f),
-                        second,
-                    }),
-                    None => Some(*second),
-                }
-            } else if contains_pane(&second, pane) {
-                match remove_pane_node(*second, pane) {
-                    Some(s) => Some(Node::Split {
-                        axis,
-                        ratio,
-                        first,
-                        second: Box::new(s),
-                    }),
-                    None => Some(*first),
-                }
-            } else {
-                Some(Node::Split {
+        } => match remove_pane_rec(*first, pane) {
+            RemoveOutcome::Removed(Some(f)) => RemoveOutcome::Removed(Some(Node::Split {
+                axis,
+                ratio,
+                first: Box::new(f),
+                second,
+            })),
+            RemoveOutcome::Removed(None) => RemoveOutcome::Removed(Some(*second)),
+            RemoveOutcome::Unchanged(f) => match remove_pane_rec(*second, pane) {
+                RemoveOutcome::Removed(Some(s)) => RemoveOutcome::Removed(Some(Node::Split {
                     axis,
                     ratio,
-                    first,
-                    second,
-                })
-            }
-        }
+                    first: Box::new(f),
+                    second: Box::new(s),
+                })),
+                RemoveOutcome::Removed(None) => RemoveOutcome::Removed(Some(f)),
+                RemoveOutcome::Unchanged(s) => RemoveOutcome::Unchanged(Node::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(f),
+                    second: Box::new(s),
+                }),
+            },
+        },
+    }
+}
+
+/// Removes `pane` from `node` by value in a single O(N) pass, replacing a
+/// split that lost a child with the surviving child. `None` means the subtree
+/// is now empty. Also used to detach panes for moves (see [`crate::movepane`]).
+pub(crate) fn remove_pane_node(node: Node, pane: PaneId) -> Option<Node> {
+    match remove_pane_rec(node, pane) {
+        RemoveOutcome::Removed(opt) => opt,
+        RemoveOutcome::Unchanged(n) => Some(n),
     }
 }
 
@@ -183,7 +219,7 @@ pub(crate) fn remove_pane_node(node: Node, pane: PaneId) -> Option<Node> {
 mod tests {
     use super::*;
     use crate::rect::Axis;
-    use crate::tree::{pane_count, pane_ids, split_pane};
+    use crate::tree::{contains_pane, pane_count, pane_ids, split_pane};
 
     /// 3 panes: root horizontal (1 top | 2 bottom), pane 1 split vertically
     /// into 1 | 3 (so pane 3 sits top-right).

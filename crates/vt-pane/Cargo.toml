@@ -12,5 +12,6 @@ libghostty-vt-sys = { workspace = true }
 libc = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
-theme = { workspace = true }
+
+[dev-dependencies]
 unicode-width = "0.2"

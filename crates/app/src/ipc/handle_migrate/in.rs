@@ -65,10 +65,22 @@ pub fn tab_offer(data: &mut Data, tab: MigrateTab, payload: &[u8], fds: Vec<Owne
             master_fd: fd.into_raw_fd(),
             child_pid: mp.pid,
         };
-        let opts = session_map::adopt_opts(mp.cols, mp.rows, dark, &data.sess.wake);
+        let cols = mp.cols.clamp(1, 500);
+        let rows = mp.rows.clamp(1, 250);
+        let opts = session_map::adopt_opts(cols, rows, dark, &data.sess.wake);
         match vtask::adopt_session(handle, snaps.get(i).and_then(|s| s.as_deref()), &opts) {
             Ok(sess) => {
-                data.st.panes.insert(*id, meta_of(mp, &data.registry));
+                let mut meta = meta_of(mp, &data.registry);
+                if let Some(ref title) = meta.manual_title {
+                    let invalid = title.is_empty()
+                        || title.chars().all(|c| c.is_ascii_digit())
+                        || title.starts_with("--")
+                        || crate::state::manual_title_taken(&data.st.panes, title, *id);
+                    if invalid {
+                        meta.manual_title = None;
+                    }
+                }
+                data.st.panes.insert(*id, meta);
                 session_map::note_spawned(&mut data.sess, *id, sess);
                 adopted.push(*id);
             }

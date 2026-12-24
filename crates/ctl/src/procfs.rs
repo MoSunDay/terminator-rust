@@ -15,7 +15,7 @@ use crate::procfs_linux as platform;
 #[cfg(target_os = "macos")]
 use crate::procfs_macos as platform;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use ipc_proto::PaneInfo;
@@ -43,24 +43,39 @@ pub fn pane_pid(info: &PaneInfo) -> i32 {
     info.pid
 }
 
+/// Pure BFS over a snapshot process table with cycle protection (`visited`).
+fn descendants_from_table(root_pid: i32, rows: &[ProcRow]) -> Vec<i32> {
+    if root_pid <= 0 {
+        return Vec::new();
+    }
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for row in rows {
+        children.entry(row.ppid).or_default().push(row.pid);
+    }
+    let mut visited = HashSet::from([root_pid]);
+    let mut out = vec![root_pid];
+    let mut queue = VecDeque::from([root_pid]);
+    while let Some(pid) = queue.pop_front() {
+        for &child in children.get(&pid).into_iter().flatten() {
+            if visited.insert(child) {
+                out.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    out
+}
+
 /// `root_pid` plus every live descendant, BFS order.
 pub fn descendants(root_pid: i32) -> Vec<i32> {
     if root_pid <= 0 {
         return Vec::new();
     }
-    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    for row in platform::proc_table() {
-        children.entry(row.ppid).or_default().push(row.pid);
+    #[cfg(target_os = "linux")]
+    if let Some(pids) = platform::fast_descendants(root_pid) {
+        return pids;
     }
-    let mut out = vec![root_pid];
-    let mut queue = VecDeque::from([root_pid]);
-    while let Some(pid) = queue.pop_front() {
-        for child in children.get(&pid).into_iter().flatten() {
-            out.push(*child);
-            queue.push_back(*child);
-        }
-    }
-    out
+    descendants_from_table(root_pid, &platform::proc_table())
 }
 
 /// First opencoder process under `root_pid` (inclusive) that has an
@@ -69,11 +84,20 @@ pub fn descendants(root_pid: i32) -> Vec<i32> {
 /// is actually driving, and linking the wrong store would submit prompts
 /// into the wrong workdir.
 pub fn find_opencoder(root_pid: i32) -> Result<Option<OcProc>, String> {
-    let comms: HashMap<i32, String> = platform::proc_table()
-        .into_iter()
-        .map(|row| (row.pid, row.comm))
+    if root_pid <= 0 {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(found) = platform::find_opencoder_fast(root_pid)? {
+        return Ok(found);
+    }
+    // Single platform table scan shared by descendants + comm lookup.
+    let table = platform::proc_table();
+    let comms: HashMap<i32, &str> = table
+        .iter()
+        .map(|row| (row.pid, row.comm.as_str()))
         .collect();
-    for pid in descendants(root_pid) {
+    for pid in descendants_from_table(root_pid, &table) {
         // exact "opencoder" or a wrapper like "opencoder-tui"
         if !comms
             .get(&pid)
@@ -103,7 +127,7 @@ pub(crate) fn pick_db(paths: Vec<PathBuf>) -> Result<Option<PathBuf>, String> {
         0 => Ok(None),
         1 => Ok(distinct.pop()),
         _ => Err(format!(
-            "opencoder has multiple stores open ({}); close one, or `oc link <pane> <session-id>` to disambiguate",
+            "opencoder has multiple stores open ({}); close one, or `oc link <pane> --session <session-id>` to disambiguate",
             distinct
                 .iter()
                 .map(|p| p.display().to_string())

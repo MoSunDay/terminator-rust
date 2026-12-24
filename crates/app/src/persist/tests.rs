@@ -358,3 +358,51 @@ fn save_leaves_no_tmp_leftovers() {
     assert!(leftovers.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_window_restore_with_single_pane_root_assigns_unique_pane_ids() {
+    let mut st = fresh_state();
+    // Window 0 has exactly 1 tab with 1 pane (PaneId 1). Add window 1 with 1 pane.
+    let w1_id = st.next_window_id;
+    st.next_window_id += 1;
+    let p2 = st.next_pane_id;
+    st.next_pane_id += 1;
+    let mut tree1 = layout_tree::empty_tree();
+    layout_tree::ensure_next_pane_id(&mut tree1, p2);
+    layout_tree::new_tab(&mut tree1, "win1");
+    st.windows.push(crate::state::WindowState {
+        id: w1_id,
+        tree: tree1,
+        ui: crate::state::window_ui(),
+    });
+    st.panes.insert(
+        p2,
+        crate::state::PaneMeta {
+            kind: remote::PaneKind::Local,
+            manual_title: None,
+            degraded: false,
+        },
+    );
+    let restored = from_persisted(&to_persisted(&st));
+    assert_eq!(restored.windows.len(), 2);
+    let ids0 = layout_tree::sorted_pane_ids(&restored.windows[0].tree.tabs[0].root);
+    let ids1 = layout_tree::sorted_pane_ids(&restored.windows[1].tree.tabs[0].root);
+    assert_ne!(ids0, ids1, "windows must never collide on PaneId(1)");
+    assert_eq!(restored.panes.len(), 2);
+}
+
+#[test]
+fn async_writer_coalesces_and_flushes_latest_state() {
+    let dir = tempdir("asyncw");
+    let path = dir.join("state.json");
+    let w = super::writer::new_writer();
+    let mut st = sample();
+    for i in 0..20 {
+        st.settings.font_size = 10.0 + (i as f32) * 0.5;
+        super::writer::schedule(&w, &path, &st);
+    }
+    super::writer::flush(&w);
+    let loaded = load(&path).expect("flushed state must load");
+    assert_eq!(loaded.settings.font_size, 19.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}

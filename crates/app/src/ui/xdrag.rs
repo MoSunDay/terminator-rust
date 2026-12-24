@@ -58,7 +58,7 @@ pub fn step(ui: &Ui, d: &mut Data, anchor: PaneId, source: u64) -> (Option<u64>,
     // no event delivery involved, so the pointer stays tracked while it
     // hovers ANOTHER window (same rationale as the edge-resize poll).
     let polled = input::pointer_poll::poll().map(|p| {
-        let s = ui.ctx().pixels_per_point().max(1.0);
+        let s = ui.ctx().pixels_per_point().max(0.01);
         (egui::pos2(p.x / s, p.y / s), p.primary_down)
     });
     let pos = polled
@@ -137,6 +137,9 @@ pub fn paint_caret(
 /// (after it when the pointer sits right of center, before otherwise),
 /// clamped into the strip.
 pub fn caret_x(chips: &[(Rect, usize)], px: f32, strip: &Rect, gap: f32) -> Option<f32> {
+    if strip.left() > strip.right() {
+        return None;
+    }
     let (r, _) = chips.iter().copied().min_by(|a, b| {
         (a.0.center().x - px)
             .abs()
@@ -178,5 +181,8 @@ mod tests {
         assert_eq!(caret_x(&chips, 80.0, &strip, 5.0), Some(52.5));
         // No chips: no caret.
         assert_eq!(caret_x(&[], 10.0, &strip, 5.0), None);
+        // Inverted strip (narrow window where reserve > width): must not panic.
+        let inverted = Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(50.0, 30.0));
+        assert_eq!(caret_x(&chips, 75.0, &inverted, 5.0), None);
     }
 }

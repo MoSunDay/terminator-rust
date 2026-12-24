@@ -28,10 +28,17 @@ fn gmods(m: &egui::Modifiers) -> GMods {
     if m.alt {
         g |= GMods::ALT;
     }
-    if m.command {
+    // Use `mac_cmd` (not `command`, which mirrors `ctrl` on Linux/Windows) so
+    // Linux/Windows Ctrl+Click never sets a bogus SUPER bit.
+    if m.mac_cmd {
         g |= GMods::SUPER;
     }
     g
+}
+
+#[inline]
+fn is_link_click_mods(m: &egui::Modifiers) -> bool {
+    (m.mac_cmd || m.ctrl) && !m.alt && !m.shift
 }
 
 /// egui button -> ghostty mouse button (back/forward -> extended 8/9,
@@ -215,10 +222,13 @@ fn on_wheel(
 /// it. Runs AFTER routing so this frame's own release still lands on the
 /// grab owner first.
 pub fn clear_phantom_grab(ui: &mut WindowUi, any_down: bool) {
-    if !any_down && ui.pointer_buttons != 0 {
-        ui.pointer_pane = None;
-        ui.pointer_buttons = 0;
-        ui.pointer_last = None;
+    if !any_down {
+        if ui.pointer_buttons != 0 {
+            ui.pointer_pane = None;
+            ui.pointer_buttons = 0;
+            ui.pointer_last = None;
+        }
+        ui.link_press = None;
     }
 }
 
@@ -233,25 +243,28 @@ pub fn handle(
     cell_h: f32,
     dirty: &mut bool,
 ) {
-    // One input read: pointer state + this frame's events, copied into a
-    // reused thread-local buffer (the old per-frame `events.clone()`
-    // malloc'd a fresh Vec per window pass, and mouse motion makes that
-    // Vec large; steady-state here is zero allocation).
-    let (any_down, hover, mods_now) =
-        ctx.input(|i| (i.pointer.any_down(), i.pointer.hover_pos(), i.modifiers));
-    let ppp = ctx.pixels_per_point();
-    let wi = st.active_idx();
-    let AppState { windows, .. } = st;
-    let Some(w) = windows.get_mut(wi) else {
-        return;
-    };
-    let WindowState { tree, ui: wui, .. } = w;
     thread_local! {
         static EVENTS: std::cell::RefCell<Vec<egui::Event>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut events = EVENTS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    ctx.input(|i| events.extend_from_slice(&i.events));
+    let (any_down, hover, mods_now, ppp) = ctx.input(|i| {
+        events.extend_from_slice(&i.events);
+        (
+            i.pointer.any_down(),
+            i.pointer.hover_pos(),
+            i.modifiers,
+            i.pixels_per_point,
+        )
+    });
+    let wi = st.active_idx();
+    let AppState { windows, .. } = st;
+    let Some(w) = windows.get_mut(wi) else {
+        events.clear();
+        EVENTS.with(|b| *b.borrow_mut() = events);
+        return;
+    };
+    let WindowState { tree, ui: wui, .. } = w;
     for ev in events.drain(..) {
         match ev {
             Event::PointerButton {
@@ -300,12 +313,12 @@ pub fn handle(
                     Some(s) if s.exit.is_none() => {
                         if pressed
                             && button == PointerButton::Primary
-                            && (modifiers.mac_cmd || modifiers.ctrl)
+                            && is_link_click_mods(&modifiers)
                         {
                             let (x, y) = surface_px(*rect, pos, ppp);
                             let (cw, ch) = vt_pane::task::cell_px(s);
-                            if let Some(url) = vt_pane::links::at(
-                                &s.term,
+                            if let Some(url) = vt_pane::links::at_session(
+                                s,
                                 (x / cw.max(1) as f32) as u16,
                                 (y / ch.max(1) as f32) as u32,
                             ) {
@@ -428,16 +441,23 @@ mod tests {
         wui.pointer_pane = Some(1);
         wui.pointer_buttons = 0b11;
         wui.pointer_last = Some(1);
-        // Buttons still down (live drag): the grab must survive.
+        wui.link_press = Some((1, Pos2::new(10.0, 10.0), "https://example.com".into()));
+        // Buttons still down (live drag): the grab and pending link press survive.
         clear_phantom_grab(wui, true);
         assert_eq!(wui.pointer_pane, Some(1));
         assert_eq!(wui.pointer_buttons, 0b11);
+        assert!(wui.link_press.is_some());
         // A release dropped by a gated frame leaves buttons set while
-        // nothing is down: the phantom grab must clear.
+        // nothing is down: both the phantom grab and stale link press clear.
         clear_phantom_grab(wui, false);
         assert_eq!(wui.pointer_pane, None);
         assert_eq!(wui.pointer_buttons, 0);
         assert_eq!(wui.pointer_last, None);
+        assert!(wui.link_press.is_none());
+        // Stale link_press without a pointer_buttons grab also clears when !any_down.
+        wui.link_press = Some((1, Pos2::new(5.0, 5.0), "https://example.com".into()));
+        clear_phantom_grab(wui, false);
+        assert!(wui.link_press.is_none());
         // No grab: a no-op.
         clear_phantom_grab(wui, false);
         assert_eq!(wui.pointer_buttons, 0);
@@ -613,5 +633,31 @@ mod tests {
         assert_eq!(st.windows[0].ui.pointer_pane, None);
         assert_eq!(st.windows[0].ui.pointer_buttons, 0);
         assert_eq!(st.windows[0].ui.pointer_last, None);
+    }
+
+    #[test]
+    fn linux_ctrl_omits_super_and_ctrl_alt_allows_rect_select() {
+        let linux_ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            mac_cmd: false,
+            alt: false,
+            shift: false,
+        };
+        let g = gmods(&linux_ctrl);
+        assert!(g.contains(GMods::CTRL));
+        assert!(!g.contains(GMods::SUPER));
+        assert!(is_link_click_mods(&linux_ctrl));
+
+        let ctrl_alt = egui::Modifiers {
+            alt: true,
+            ..linux_ctrl
+        };
+        assert!(!is_link_click_mods(&ctrl_alt));
+        let ctrl_shift = egui::Modifiers {
+            shift: true,
+            ..linux_ctrl
+        };
+        assert!(!is_link_click_mods(&ctrl_shift));
     }
 }

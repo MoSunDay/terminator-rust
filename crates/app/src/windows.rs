@@ -79,6 +79,7 @@ pub fn remove_window(d: &mut Data, idx: usize) {
     let Some(w) = d.st.windows.get(idx) else {
         return;
     };
+    let gone_id = w.id;
     let panes: Vec<PaneId> = w
         .tree
         .tabs
@@ -87,7 +88,17 @@ pub fn remove_window(d: &mut Data, idx: usize) {
         .collect();
     for pane in panes {
         d.st.panes.remove(&pane);
-        crate::session_map::terminate(&mut d.sess, pane);
+        crate::session_map::forget_pane(&mut d.sess, pane);
+    }
+    d.ui.screens.outer.remove(&gone_id);
+    d.ui.screens.strip.remove(&gone_id);
+    if d.ui
+        .xdrag
+        .as_ref()
+        .is_some_and(|x| x.source == gone_id || x.over == Some(gone_id))
+    {
+        d.ui.xdrag = None;
+        d.ui.pointer_screen = None;
     }
     d.st.windows.remove(idx);
     d.st.retarget_after_remove(idx);
@@ -153,7 +164,7 @@ pub fn render(ui: &mut egui::Ui, d: &mut Data, idx: usize) {
     // it to the foreground.
     if ui
         .ctx()
-        .input(|i| i.viewport().focused != Some(true) && i.pointer.any_pressed())
+        .input(|i| i.viewport().focused == Some(false) && i.pointer.any_pressed())
     {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
     }
@@ -166,7 +177,7 @@ pub fn render(ui: &mut egui::Ui, d: &mut Data, idx: usize) {
     let pal = render::colors::palette_of(&d.st.theme_name);
     let opacity = d.st.settings.opacity;
     let chrome = render::colors::with_opacity(
-        render::colors::to_c32(render::colors::chrome_bg(&pal)),
+        render::colors::to_c32(render::colors::chrome_bg(pal)),
         opacity,
     );
     let page_bg = render::colors::with_opacity(render::colors::to_c32(pal.background), opacity);
@@ -185,7 +196,13 @@ pub fn render(ui: &mut egui::Ui, d: &mut Data, idx: usize) {
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(page_bg))
-        .show(ui, |panel| render::screen::screen(panel, d));
+        .show(ui, |panel| render::screen::screen(panel, d, win_rect));
+    // screen() can also remove this window mid-pass (pane header X, context
+    // menu Close pane, or dead-pane click on the last pane): never run IME or
+    // resize strips against whichever sibling shifted into slot `idx`.
+    if d.st.windows.get(idx).map(|w| w.id) != Some(id) {
+        return;
+    }
     // IME anchor sync last: screen() just refreshed the focused pane's
     // cursor rect. A no-op while a rename editor owns the keyboard.
     input::ime::sync(ui.ctx(), d, idx);
@@ -198,7 +215,7 @@ pub fn render(ui: &mut egui::Ui, d: &mut Data, idx: usize) {
         egui::Stroke::new(
             1.0,
             render::colors::with_opacity(
-                render::colors::to_c32(render::colors::hairline(&pal)),
+                render::colors::to_c32(render::colors::hairline(pal)),
                 opacity,
             ),
         ),
@@ -226,21 +243,24 @@ pub fn render_secondaries(ctx: &egui::Context, d: &mut Data) {
                 wm_close = true;
             }
             render(ui, d, i);
-            // This callback runs as the window's own render pass, so the
-            // inspector Window layers into THIS viewport - a panel opened
-            // from a secondary stays in (and edits) that secondary. Skip
-            // when the pass above removed the window mid-frame.
-            if d.st.windows.get(i).map(|w| w.id) == Some(id) {
-                ui::inspector::show(ui.ctx(), d, i);
+            // Re-locate `id` by identity: an earlier window could have been
+            // dropped mid-pass, shifting `id` down in `d.st.windows`.
+            if let Some(cur) = d.st.windows.iter().position(|w| w.id == id) {
+                d.st.active = cur;
+                ui::inspector::show(ui.ctx(), d, cur);
                 // Registered AFTER the inspector so the modal sits on top.
-                ui::close_dialog::show(ui.ctx(), d, i);
+                ui::close_dialog::show(ui.ctx(), d, cur);
             }
         });
-        let gone = d.st.windows.get(i).map(|w| w.id) != Some(id);
-        if wm_close && !gone {
-            remove_window(d, i);
-        } else if !gone {
-            i += 1;
+        match d.st.windows.iter().position(|w| w.id == id) {
+            Some(cur) if wm_close => {
+                remove_window(d, cur);
+                i = cur.min(i);
+            }
+            Some(cur) => {
+                i = cur + 1;
+            }
+            None => {}
         }
     }
 }

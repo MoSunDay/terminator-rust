@@ -341,10 +341,11 @@ fn build_window(id: u64, active_tab: usize, tabs: &[PTab], b: &mut Builder) -> W
         };
     }
     let mut tree = new_tree(&tabs[0].title);
-    if b.next > 2 {
-        // Not the first window: new_tree() reserved pane 1, which window 1
-        // already owns. Drop that seed tab and re-seed the allocator above
-        // the global budget before allocating a fresh one.
+    if !b.panes.is_empty() {
+        // Not the first window with panes: `new_tree()` always seeds pane 1,
+        // which window 0 already owns (even when window 0 has only 1 pane so
+        // `b.next == 2`). Drop that seed tab and re-seed above the global
+        // budget before allocating a fresh pane id.
         close_tab(&mut tree, 0);
         ensure_next_pane_id(&mut tree, b.next);
         new_tab(&mut tree, &tabs[0].title);
@@ -396,9 +397,11 @@ fn first_leaf(tree: &LayoutTree, tab: usize) -> Option<PaneId> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Disk I/O
-// ---------------------------------------------------------------------------
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub mod writer;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// `~/.terminator-rust/state.json` (via the shared `paths` crate, which
 /// migrates a legacy `$XDG_CONFIG_HOME`/`~/.config` file forward on first
@@ -407,26 +410,36 @@ pub fn state_path() -> PathBuf {
     paths::migrate_legacy("state.json")
 }
 
-/// Atomically write `st` to `path`: the tmp file is pid-suffixed (two
-/// app instances sharing a `$HOME` must not interleave writes into one
-/// shared tmp), fsynced before the rename (a crash right after the
-/// rename must not leave an empty state.json), then renamed over the
-/// target. Never panics.
-pub fn save(path: &Path, st: &AppState) -> anyhow::Result<()> {
-    let json = serde_json::to_string_pretty(&to_persisted(st))?;
+/// Atomically write an already-built `Persisted` snapshot to `path`, cleaning
+/// up the staging `.tmp` file if any I/O step fails.
+fn save_persisted(path: &Path, persisted: &Persisted) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(persisted)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".tmp{}", std::process::id()));
+    tmp.push(format!(".tmp{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(json.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let res = (|| -> anyhow::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Atomically write `st` to `path` synchronously.
+#[allow(dead_code)]
+pub fn save(path: &Path, st: &AppState) -> anyhow::Result<()> {
+    save_persisted(path, &to_persisted(st))
 }
 
 /// Best-effort backup of an unparseable state file before the caller

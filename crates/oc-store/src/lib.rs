@@ -11,5 +11,7 @@
 //! enforce `user_version == 18` plus the exact `session_inputs` columns.
 //!
 //! Pure-functional style: plain structs + free functions, no OOP.
+#[cfg(test)]
+mod bench_hotpaths;
 pub mod db;
 pub mod ulid;

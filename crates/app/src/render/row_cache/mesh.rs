@@ -48,6 +48,7 @@ impl BakeKey {
 /// against one frame's clip rect would permanently drop shapes when a
 /// later frame has a different (smaller) clip. Only textures present in
 /// the input appear in the output; empty meshes are dropped.
+#[allow(dead_code)]
 pub fn bake(pixels_per_point: f32, key: BakeKey, shapes: Vec<Shape>) -> Vec<Arc<Mesh>> {
     if shapes.is_empty() {
         return Vec::new();

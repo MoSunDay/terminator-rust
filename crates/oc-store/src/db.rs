@@ -26,7 +26,9 @@ const REQUIRED_INPUT_COLUMNS: [&str; 10] = [
     "recorded",
 ];
 
-const REQUIRED_SESSION_COLUMNS: [&str; 3] = ["id", "updated_at", "title"];
+const REQUIRED_SESSION_COLUMNS: [&str; 4] = ["id", "updated_at", "title", "workdir_hash"];
+
+const REQUIRED_EVENT_COLUMNS: [&str; 5] = ["seq", "session_id", "type", "payload_json", "ts"];
 
 /// One open store. `rusqlite::Connection` is `!Sync`, so a `Store` is owned
 /// single-threaded per CLI invocation and never shared across threads.
@@ -49,9 +51,11 @@ pub fn open_rw(path: &Path) -> Result<Store> {
         .context("set busy_timeout=30000")?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .context("set foreign_keys=ON")?;
+    // Verify schema BEFORE mutating journal_mode so a foreign or wrong-version
+    // database file is never modified on disk.
+    check_schema(&conn, path)?;
     // journal_mode is best-effort (fails on some filesystems): log-ignore.
     let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()));
-    check_schema(&conn, path)?;
     Ok(Store {
         conn,
         path: path.to_path_buf(),
@@ -89,6 +93,7 @@ fn check_schema(conn: &Connection, path: &Path) -> Result<()> {
     }
     check_columns(conn, path, "session_inputs", &REQUIRED_INPUT_COLUMNS)?;
     check_columns(conn, path, "sessions", &REQUIRED_SESSION_COLUMNS)?;
+    check_columns(conn, path, "session_events", &REQUIRED_EVENT_COLUMNS)?;
     Ok(())
 }
 
@@ -145,6 +150,22 @@ pub struct Receipt {
     pub ts: i64,
 }
 
+/// Primary-key status of one `session_inputs` row (O(log N) lookup by `seq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputStatus {
+    pub seq: i64,
+    pub delivery: String,
+    pub promoted_seq: Option<i64>,
+    pub recorded: bool,
+}
+
+impl InputStatus {
+    /// True once the runner has promoted or recorded this input.
+    pub fn is_consumed(&self) -> bool {
+        self.promoted_seq.is_some() || self.recorded
+    }
+}
+
 impl Store {
     /// Path this store was opened from (for CLI diagnostics).
     pub fn path(&self) -> &Path {
@@ -155,7 +176,7 @@ impl Store {
     pub fn sessions(&self, limit: u32) -> Result<Vec<SessionRow>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, title, updated_at, workdir_hash FROM sessions
                  ORDER BY updated_at DESC LIMIT ?1",
             )
@@ -180,11 +201,12 @@ impl Store {
     }
 
     pub fn session_exists(&self, id: &str) -> Result<bool> {
-        let found: Option<i64> = self
+        let mut stmt = self
             .conn
-            .query_row("SELECT 1 FROM sessions WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")
+            .context("prepare session_exists query")?;
+        let found: Option<i64> = stmt
+            .query_row([id], |row| row.get(0))
             .optional()
             .context("check session exists")?;
         Ok(found.is_some())
@@ -196,19 +218,17 @@ impl Store {
         if delivery != "steer" && delivery != "queue" {
             bail!("delivery must be \"steer\" or \"queue\", got {delivery:?}");
         }
-        if !self.session_exists(session)? {
-            bail!("session {session} not found in this store");
-        }
         self.conn
             .execute("BEGIN IMMEDIATE", [])
             .context("BEGIN IMMEDIATE on session_inputs")?;
         match self.insert_input_row(session, delivery, prompt) {
-            Ok(seq) => {
-                self.conn
-                    .execute("COMMIT", [])
-                    .context("commit session_inputs insert")?;
-                Ok(seq)
-            }
+            Ok(seq) => match self.conn.execute("COMMIT", []) {
+                Ok(_) => Ok(seq),
+                Err(err) => {
+                    let _ = self.conn.execute("ROLLBACK", []);
+                    Err(err).context("commit session_inputs insert")
+                }
+            },
             Err(err) => {
                 let _ = self.conn.execute("ROLLBACK", []);
                 Err(err)
@@ -217,32 +237,68 @@ impl Store {
     }
 
     fn insert_input_row(&self, session: &str, delivery: &str, prompt: &str) -> Result<i64> {
-        let next: i64 = self
+        if !self.session_exists(session)? {
+            bail!("session {session} not found in this store");
+        }
+        let mut next_stmt = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT COALESCE(MAX(admitted_seq), 0) + 1 FROM session_inputs
                  WHERE session_id = ?1",
-                [session],
-                |row| row.get(0),
             )
+            .context("prepare next admitted_seq query")?;
+        let next: i64 = next_stmt
+            .query_row([session], |row| row.get(0))
             .with_context(|| format!("compute next admitted_seq for session {session}"))?;
-        self.conn
-            .execute(
+        let mut ins_stmt = self
+            .conn
+            .prepare_cached(
                 "INSERT INTO session_inputs
                    (id, session_id, delivery, prompt, images_json, display_text,
                     admitted_seq, promoted_seq, recorded)
                  VALUES (?1, ?2, ?3, ?4, '[]', NULL, ?5, NULL, 0)",
-                rusqlite::params![crate::ulid::new(), session, delivery, prompt, next],
             )
+            .context("prepare insert_input statement")?;
+        ins_stmt
+            .execute(rusqlite::params![
+                crate::ulid::new(),
+                session,
+                delivery,
+                prompt,
+                next
+            ])
             .with_context(|| format!("insert {delivery} input for session {session}"))?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// O(log N) primary-key lookup of one input row's consumption status.
+    /// Avoids scanning `session_events` and never misses receipts past a
+    /// fixed event limit.
+    pub fn input_status(&self, seq: i64) -> Result<Option<InputStatus>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, delivery, promoted_seq, recorded FROM session_inputs WHERE seq = ?1",
+            )
+            .context("prepare input_status query")?;
+        stmt.query_row([seq], |row| {
+            let recorded_int: i64 = row.get(3)?;
+            Ok(InputStatus {
+                seq: row.get(0)?,
+                delivery: row.get(1)?,
+                promoted_seq: row.get(2)?,
+                recorded: recorded_int != 0,
+            })
+        })
+        .optional()
+        .context("run input_status query")
     }
 
     /// Inputs not yet claimed by the runner, admission order first.
     pub fn pending(&self, session: &str) -> Result<Vec<PendingInput>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT seq, id, delivery, prompt, admitted_seq FROM session_inputs
                  WHERE session_id = ?1 AND promoted_seq IS NULL AND recorded = 0
                  ORDER BY admitted_seq ASC, seq ASC",
@@ -266,48 +322,42 @@ impl Store {
             .context("decode pending rows")
     }
 
-    /// Consumed-input receipts, oldest first (the newest `limit` events).
+    /// Consumed-input receipts, oldest first (the newest `limit` valid events).
     pub fn receipts(&self, session: &str, limit: u32) -> Result<Vec<Receipt>> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT seq, type, payload_json, ts FROM session_events
+            .prepare_cached(
+                "SELECT json_extract(payload_json, '$.seq'),
+                        type,
+                        CASE
+                          WHEN json_type(payload_json, '$.text') = 'text'
+                          THEN json_extract(payload_json, '$.text')
+                          ELSE ''
+                        END,
+                        ts
+                 FROM session_events
                  WHERE session_id = ?1
                    AND type IN ('steer_consumed', 'queue_consumed')
+                   AND CASE
+                         WHEN json_valid(payload_json)
+                         THEN json_type(payload_json, '$.seq')
+                       END = 'integer'
                  ORDER BY seq DESC LIMIT ?2",
             )
             .context("prepare receipts query")?;
         let rows = stmt
             .query_map(rusqlite::params![session, limit], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
+                Ok(Receipt {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    text: row.get(2)?,
+                    ts: row.get(3)?,
+                })
             })
             .context("run receipts query")?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(limit.min(64) as usize);
         for row in rows {
-            let (eseq, kind, payload_json, ts) =
-                row.with_context(|| format!("decode receipt event for session {session}"))?;
-            let payload: serde_json::Value = serde_json::from_str(&payload_json)
-                .with_context(|| format!("parse payload of event {eseq}"))?;
-            // Without the referenced seq the receipt is unusable: skip it.
-            let Some(seq) = payload.get("seq").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            let text = payload
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            out.push(Receipt {
-                seq,
-                kind,
-                text,
-                ts,
-            });
+            out.push(row.with_context(|| format!("decode receipt event for session {session}"))?);
         }
         out.reverse();
         Ok(out)

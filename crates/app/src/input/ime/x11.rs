@@ -39,7 +39,7 @@ fn connect() -> Option<State> {
     let modifiers = std::env::var("XMODIFIERS").ok()?;
     let classes: &[&str] = match modifiers.as_str() {
         "@im=ibus" => &["ibus-ui-gtk3"],
-        "@im=fcitx" => &["fcitx", "fcitx5"],
+        "@im=fcitx" | "@im=fcitx5" => &["fcitx", "fcitx5"],
         _ => return None,
     };
     let (conn, screen) = x11rb::connect(None).ok()?;
@@ -144,8 +144,9 @@ fn repair(s: &mut State, local_caret: Rect, composing: bool) -> Result<bool> {
             Some(found)
         }
         // Briefly unmapped while the IME redraws candidates: keep the
-        // identity and re-check on the next frame.
-        None if s.last_seen.elapsed() < CANDIDATE_GRACE => {
+        // identity and re-check on the next frame (only if we were actually
+        // tracking a candidate window; a fresh composition must probe).
+        None if s.candidate.is_some() && s.last_seen.elapsed() < CANDIDATE_GRACE => {
             return Ok(false);
         }
         None => {
@@ -218,22 +219,61 @@ fn repair(s: &mut State, local_caret: Rect, composing: bool) -> Result<bool> {
 // SAME ic from its XI FocusOut/FocusIn handlers, and that pair is what
 // resets the ibus server-side preedit state after a commit - recreating
 // the context instead wedges the server (see ime::restart_after_commit).
-thread_local! {
-    /// Window whose focus the bounce is holding (set by the FocusOut half).
-    static BOUNCE: std::cell::Cell<Window> = const { std::cell::Cell::new(0) };
+struct BounceConn {
+    conn: RustConnection,
+    root: Window,
+    pid_atom: Atom,
 }
 
-fn focused_self() -> Result<Option<Window>> {
+fn connect_bounce() -> Result<BounceConn> {
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;
     let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
-    let win = conn.get_input_focus()?.reply()?.focus;
-    if win == 0 || win == 1 || win == root {
+    Ok(BounceConn {
+        conn,
+        root,
+        pid_atom,
+    })
+}
+
+thread_local! {
+    /// Window whose focus the bounce is holding (set by the FocusOut half).
+    static BOUNCE: Cell<Window> = const { Cell::new(0) };
+    /// Persistent X11 connection for focus-bounce (avoids 3x reconnect per commit).
+    static BOUNCE_CONN: RefCell<Option<BounceConn>> = const { RefCell::new(None) };
+}
+
+fn with_bounce_conn<R>(f: impl Fn(&BounceConn) -> Result<R>) -> Result<R> {
+    BOUNCE_CONN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(connect_bounce()?);
+        }
+        if let Some(bc) = guard.as_ref() {
+            if let Ok(val) = f(bc) {
+                return Ok(val);
+            }
+        }
+        // Connection went stale: reconnect once and retry.
+        *guard = None;
+        let fresh = connect_bounce()?;
+        let res = f(&fresh);
+        if res.is_ok() {
+            *guard = Some(fresh);
+        }
+        res
+    })
+}
+
+fn focused_self(bc: &BounceConn) -> Result<Option<Window>> {
+    let win = bc.conn.get_input_focus()?.reply()?.focus;
+    if win == 0 || win == 1 || win == bc.root {
         return Ok(None);
     }
     // Never bounce another process's window (focus can race a switch).
-    let pid = conn
-        .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+    let pid = bc
+        .conn
+        .get_property(false, win, bc.pid_atom, AtomEnum::CARDINAL, 0, 1)?
         .reply()?;
     Ok((pid.value32().and_then(|mut v| v.next()) == Some(std::process::id())).then_some(win))
 }
@@ -251,31 +291,33 @@ fn set_focus(conn: &RustConnection, win: Window) -> Result<()> {
 /// false when this process holds no focused window - nothing to bounce, and
 /// the eventual FocusIn arms the ic anyway.
 pub(crate) fn begin_focus_bounce() -> bool {
-    (|| -> Result<bool> {
-        let Some(win) = focused_self()? else {
+    if super::is_wayland() {
+        return false;
+    }
+    with_bounce_conn(|bc| {
+        let Some(win) = focused_self(bc)? else {
             return Ok(false);
         };
-        let (conn, screen) = x11rb::connect(None)?;
-        let root = conn.setup().roots[screen].root;
-        set_focus(&conn, root)?;
+        set_focus(&bc.conn, bc.root)?;
         BOUNCE.with(|b| b.set(win));
         Ok(true)
-    })()
+    })
     .unwrap_or(false)
 }
 
 /// FocusIn half: winit's X11 backend only calls XSetICFocus from this event,
 /// which is what (re)arms the ic the bounce defocused.
 pub(crate) fn finish_focus_bounce() {
-    let _ = (|| -> Result<()> {
-        let win = BOUNCE.with(Cell::get);
-        if win == 0 {
-            return Ok(());
-        }
+    if super::is_wayland() {
         BOUNCE.with(|b| b.set(0));
-        let (conn, _) = x11rb::connect(None)?;
-        set_focus(&conn, win)
-    })();
+        return;
+    }
+    let win = BOUNCE.with(Cell::get);
+    if win == 0 {
+        return;
+    }
+    BOUNCE.with(|b| b.set(0));
+    let _ = with_bounce_conn(|bc| set_focus(&bc.conn, win));
 }
 
 /// One pass of the panel chase (see [`repair`]). Returns the panel-vanish
@@ -283,24 +325,29 @@ pub(crate) fn finish_focus_bounce() {
 /// mid-composition with nothing taking its place - only meaningful while
 /// `composing` (outside it the chase is reset and never reports).
 pub fn sync(ctx: &Context, caret: Rect, composing: bool) -> bool {
-    if !ctx.input(|i| i.focused) {
+    if super::is_wayland() {
         return false;
     }
     thread_local! {
         static STATE: RefCell<Option<State>> = RefCell::new(connect());
     }
+    if !ctx.input(|i| i.focused) {
+        if !composing {
+            STATE.with(|state| {
+                if let Some(st) = state.borrow_mut().as_mut() {
+                    st.candidate = None;
+                    st.commanded = None;
+                }
+            });
+        }
+        return false;
+    }
     STATE.with(|state| {
-        let vanished = state.borrow_mut().as_mut().is_some_and(|st| {
-            repair(st, caret * ctx.pixels_per_point(), composing).unwrap_or(false)
-        });
-        // The panel chase must run for the WHOLE composition: the IME
-        // server re-docks its panel asynchronously after its own
-        // triggers (every candidate update), and none of that wakes a
-        // frame - stopping at the first "settled" observation left the
-        // panel parked when the server's last move landed after ours
-        // (release-build timing exposed it; the idempotence latch keeps
-        // each pass cheap: no XMoveWindow while genuinely in place).
-        // Outside composition `repair` early-returns and no loop runs.
+        let mut guard = state.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        let vanished = repair(st, caret * ctx.pixels_per_point(), composing).unwrap_or(false);
         if composing {
             crate::render::cadence::request_root_after(ctx, Duration::from_millis(16));
         }

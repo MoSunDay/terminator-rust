@@ -67,25 +67,42 @@ pub fn leaf_count(node: &MigrateNode) -> usize {
 /// length + bytes. A `None` snapshot encodes as a zero-length block (so a
 /// `Some(vec![])` snapshot is indistinguishable from `None` on the wire).
 pub fn encode_payload(snaps: &[Option<Vec<u8>>]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let total: usize = snaps
+        .iter()
+        .map(|s| 4usize.saturating_add(s.as_ref().map_or(0, Vec::len)))
+        .sum();
+    let mut out = Vec::with_capacity(total);
     for snap in snaps {
         let len = snap.as_ref().map_or(0, |b| b.len());
-        out.extend_from_slice(&(len as u32).to_le_bytes());
+        let wire_len = u32::try_from(len).unwrap_or(u32::MAX);
+        out.extend_from_slice(&wire_len.to_le_bytes());
         if let Some(bytes) = snap {
-            out.extend_from_slice(bytes);
+            out.extend_from_slice(&bytes[..(wire_len as usize)]);
         }
     }
     out
 }
 
 /// Decode `n` blocks; errors (via `String`) on truncation, trailing bytes
-/// after the `n`th block, or total > [`MAX_MIGRATE_PAYLOAD`].
+/// after the `n`th block, `n > MAX_MIGRATE_PANES`, or total > [`MAX_MIGRATE_PAYLOAD`].
 pub fn decode_payload(payload: &[u8], n: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
     if payload.len() > MAX_MIGRATE_PAYLOAD {
         return Err(format!(
             "migrate payload {} bytes exceeds limit {}",
             payload.len(),
             MAX_MIGRATE_PAYLOAD
+        ));
+    }
+    if n > MAX_MIGRATE_PANES {
+        return Err(format!(
+            "migrate payload block count {n} exceeds limit {MAX_MIGRATE_PANES}"
+        ));
+    }
+    if payload.len() < n.saturating_mul(4) {
+        return Err(format!(
+            "migrate payload truncated: {n} blocks need at least {} header bytes, has {}",
+            n.saturating_mul(4),
+            payload.len()
         ));
     }
     let mut out = Vec::with_capacity(n);
@@ -315,6 +332,9 @@ mod tests {
             err.contains("trailing") && !err.contains("exceeds"),
             "{err}"
         );
+        // Oversized block count must fail cleanly before Vec::with_capacity(n) OOMs.
+        let err = decode_payload(&[], usize::MAX).unwrap_err();
+        assert!(err.contains("exceeds limit"), "{err}");
     }
 
     #[test]

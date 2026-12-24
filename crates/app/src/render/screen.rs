@@ -90,7 +90,10 @@ fn fold_cursor_blink(
 }
 
 /// Render the whole terminal area into the central panel ui.
-pub fn screen(ui: &mut Ui, d: &mut Data) {
+/// `win_rect` is the full window rect (including the top tab bar) so
+/// edge-resize probes align with `resize::handle` and never suppress clicks
+/// along the top of the central panel.
+pub fn screen(ui: &mut Ui, d: &mut Data, win_rect: Rect) {
     let ctx = ui.ctx().clone();
     let pal = colors::palette_of(&d.st.theme_name);
     let font_size = d.st.settings.font_size;
@@ -131,12 +134,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                 session.copy_transport.store(next, Ordering::Release);
             }
 
-            if let Some(text) = session
-                .clipboard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            if let Some(text) = vt_pane::clipboard::take_pending(&session.clipboard) {
                 ctx.copy_text(text);
             }
         }
@@ -201,7 +199,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
         None
     } else {
         ui.input(|i| i.pointer.interact_pos())
-            .and_then(|p| resize::dir_at(area, p))
+            .and_then(|p| resize::dir_at(win_rect, p))
     };
     // The active tab's divider list is computed ONCE per pass and shared
     // by interaction and paint (previously the layout tree was re-walked
@@ -251,13 +249,26 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
     let rects = pane_rects(st, area, m.header_h);
     // Uniform pane appearance: one opaque bg + one fill alpha for every
     // pane (theme or global override, times the glass/opacity ladders).
-    let pane_bg = colors::effective_bg(&pal, st.settings.bg_color);
+    let pane_bg = colors::effective_bg(pal, st.settings.bg_color);
     let fill_alpha = colors::pane_bg_alpha(st.settings.transparency, st.settings.opacity);
 
     // Raw pointer routing (reporting / selection / wheel) over pane content
     // rects; suppressed while a divider drag, a pane drag, a border
-    // resize or the close dialog owns the pointer.
-    if !dragging && pane_drag.is_none() && edge.is_none() && !modal {
+    // resize or the close dialog owns the pointer. Skip allocating
+    // `content_rects` and entering `pointer::handle` on frames with no pointer
+    // or wheel events (steady-state typing / output frames).
+    let has_pointer_ev = ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { .. }
+                    | egui::Event::PointerMoved(_)
+                    | egui::Event::PointerGone
+                    | egui::Event::MouseWheel { .. }
+            )
+        })
+    });
+    if has_pointer_ev && !dragging && pane_drag.is_none() && edge.is_none() && !modal {
         let content_rects: Vec<(PaneId, Rect)> = rects
             .iter()
             .map(|(p, lt)| (*p, grid::egui_rect(content_rect(*lt, m.header_h))))
@@ -271,6 +282,10 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
     if let Some(w) = st.win_mut() {
         pointer::clear_phantom_grab(&mut w.ui, any_down);
     }
+
+    let ppp = ctx.pixels_per_point();
+    let galley_ep = crate::ui::galley_cache::epoch(&ctx);
+    let mut bake = row_cache::BakeKey::for_context(&ctx);
 
     for &(pane, lt) in &rects {
         // A dead-pane click or the pane-header X can close the LAST pane
@@ -288,16 +303,30 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
         let header = Rect::from_min_size(full.min, egui::vec2(full.width(), m.header_h));
         let content = grid::egui_rect(content_rect(lt, m.header_h));
 
-        pane_header::show(ui, header, pane, tab, st, sess, uist, &pal, dirty);
+        pane_header::show(
+            ui, header, pane, tab, st, sess, uist, pal, &m, galley_ep, dirty,
+        );
+        // Header X can close this pane (or its window) mid-loop: never render
+        // a dead-pane placeholder or attach context menus to a vanished pane.
+        if st.win().map(|w| w.id) != win_id || !st.panes.contains_key(&pane) {
+            continue;
+        }
 
         // No session at all (spawn backoff) or the child exited.
         let dead = sess.map.get(&pane).is_none_or(|s| s.exit.is_some());
         match sess.map.get_mut(&pane) {
             Some(s) if s.exit.is_none() => {
                 // Read-only viewport queries first: `fr` keeps the session
-                // borrow until the end of this arm.
+                // borrow until the end of this arm. Only compute scrollback
+                // geometry when the scrollbar will actually paint (focused +
+                // detached viewport) — avoids an FFI call on every live pane.
+                let is_focused = Some(pane) == focused;
                 let vp_pinned = vt_pane::viewport::pinned(s);
-                let vp_geo = vt_pane::viewport::geometry(s);
+                let vp_geo = if is_focused && !vp_pinned {
+                    vt_pane::viewport::geometry(s)
+                } else {
+                    None
+                };
                 // One call, one borrow: `sync_frame` resizes if the pane's
                 // grid moved and hands back the snapshot TOGETHER with the
                 // generation it was built at. Reading the generation before
@@ -319,11 +348,14 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                         );
                     }
                 }
-                // Read AFTER the stale-preedit clear: the same frame must
-                // paint the cleared state, not one frame of stale preview.
-                let text = st.win().and_then(|w| w.ui.ime.clone());
-                let composing =
-                    Some(pane) == focused && text.as_deref().is_some_and(|t| !t.is_empty());
+                // Read AFTER the stale-preedit clear, and only for the focused
+                // pane (avoid cloning `Option<String>` on every unfocused pane).
+                let text = if is_focused {
+                    st.win().and_then(|w| w.ui.ime.clone())
+                } else {
+                    None
+                };
+                let composing = is_focused && text.as_deref().is_some_and(|t| !t.is_empty());
                 let span = preedit::first_span(ui.ctx(), text.as_deref(), cell, font_size);
                 blink_text |= fr.has_blink;
                 // NO_MOTION pins the blink (tokens::cursor_alpha), so no
@@ -340,7 +372,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                 let shown = preedit::placement::preview(fr, composing, span);
                 let args = grid::DrawArgs {
                     fr: &shown,
-                    pal: &pal,
+                    pal,
                     cell,
                     font_size,
                     cursor_alpha: if Some(pane) == focused && !composing {
@@ -369,14 +401,18 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                         // cursor cell is an uncached overlay, so a
                         // blink edge repaints no row at all.
                         blink_on: blink_on && fr.has_blink,
-                        pixels_per_point: ctx.pixels_per_point(),
+                        pixels_per_point: ppp,
                         // Atlas growth (new glyphs elsewhere on the
                         // desktop) changes text UV normalization; the
                         // tessellation options are baked into the mesh
                         // too, so both invalidate every cached layer.
-                        bake: row_cache::BakeKey::for_context(&ctx),
+                        bake,
+                        default_fg: shown.default_fg,
+                        default_bg: shown.default_bg,
+                        selection_bg: pal.selection_background,
                     };
                     shapes.paint(&ctx, &painter, pane, key, fgen, &args);
+                    bake.atlas_size = ctx.fonts(|f| f.font_image_size());
                 }
                 // Scrollback review indicator over the grid, right edge.
                 if Some(pane) == focused && !vp_pinned {
@@ -438,7 +474,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                     &painter,
                     content,
                     colors::with_opacity(pane_bg, fill_alpha),
-                    colors::to_c32(colors::title_text(&pal)),
+                    colors::to_c32(colors::title_text(pal)),
                     &msg,
                     m.dead_font,
                 );
@@ -491,7 +527,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
             painter.rect_stroke(
                 full,
                 CARD_RADIUS,
-                Stroke::new(1.0, colors::to_c32(colors::hairline(&pal))),
+                Stroke::new(1.0, colors::to_c32(colors::hairline(pal))),
                 StrokeKind::Inside,
             );
         }
@@ -510,7 +546,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
             painter.rect_filled(
                 s,
                 0.0,
-                colors::with_opacity(colors::to_c32(colors::chrome_bg(&pal)), st.settings.opacity),
+                colors::with_opacity(colors::to_c32(colors::chrome_bg(pal)), st.settings.opacity),
             );
             // Handle brightens from the resting divider step to a
             // clear hover step while the pointer is on the strip.
@@ -581,7 +617,7 @@ pub fn screen(ui: &mut Ui, d: &mut Data) {
                     grid::egui_rect(layout_tree::zone_rect(&grid::lt_rect(full), zone, 0.5));
                 // src stays None on a cross-tab drag (the pane is not in
                 // this tab's rects): only the target ring + preview paint.
-                dropzone::paint(&painter, &pal, src, full, preview);
+                dropzone::paint(&painter, pal, src, full, preview);
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }

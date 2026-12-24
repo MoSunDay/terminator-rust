@@ -92,13 +92,13 @@ pub fn find_divider(tab: &Tab, area: LRect, gap: f32, pos: Pos2, tol: f32) -> Op
 /// and paint, so hit tests no longer re-walk the layout tree.
 pub fn find_divider_in(divs: &[DividerHit], pos: Pos2, tol: f32) -> Option<DividerHit> {
     divs.iter()
-        .filter(|d| {
-            let grown = d.strip.expand(tol);
-            grown.contains(pos)
-        })
+        .filter(|d| d.strip.expand(tol).contains(pos))
         .min_by_key(|d| {
-            let c = d.strip.center();
-            ((c.x - pos.x).abs() + (c.y - pos.y).abs()) as u64
+            // Point-to-rect squared distance avoids T-junction midpoint bias
+            // toward shorter sibling strips.
+            let dx = pos.x.clamp(d.strip.min.x, d.strip.max.x) - pos.x;
+            let dy = pos.y.clamp(d.strip.min.y, d.strip.max.y) - pos.y;
+            ((dx * dx + dy * dy) * 1024.0) as u64
         })
         .copied()
 }
@@ -200,7 +200,7 @@ pub fn divider_interaction(
     });
     let resp = ui.interact(
         hit.strip,
-        egui::Id::new("divider").with(hit.pane),
+        egui::Id::new("divider").with(hit.pane).with(hit.level),
         Sense::DRAG,
     );
     if resp.drag_started_by(egui::PointerButton::Primary) {

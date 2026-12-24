@@ -17,7 +17,7 @@ fn frame(cols: u16, rows: u16, cells: Vec<Vec<CellData>>) -> VtFrame {
         cols,
         rows,
         cursor: FrameCursor::default(),
-        cells,
+        cells: cells.into(),
         ..Default::default()
     }
 }
@@ -41,7 +41,7 @@ fn uniform_rows_merge_into_one_run() {
     assert_eq!((rs[0].x, rs[0].y, rs[0].cols, rs[0].rows), (0, 0, 5, 3));
 
     // rows past cells.len() stay default and break the vertical merge
-    let one = frame(5, 3, vec![fr.cells[0].clone()]);
+    let one = frame(5, 3, vec![fr.cells[0].to_vec()]);
     let rs = runs(&one);
     assert_eq!(rs.len(), 1);
     assert_eq!(rs[0].rows, 1);
@@ -332,4 +332,68 @@ fn run_rect_bleeds_only_at_the_last_grid_column_and_row() {
         color: Color32::RED,
     };
     assert_eq!(run_rect(pane, &short, cell, 5, 3).right(), 46.0);
+}
+
+fn assert_exact_partition(fr: &VtFrame, rs: &[BgRun]) {
+    let (cols, rows) = (fr.cols as usize, fr.rows as usize);
+    let mut painted: Vec<Vec<Option<Color32>>> = vec![vec![None; cols]; rows];
+    for r in rs {
+        assert!(r.cols > 0 && r.rows > 0, "empty run: {r:?}");
+        for y in r.y..r.y + r.rows {
+            for x in r.x..r.x + r.cols {
+                assert!(
+                    painted[y as usize][x as usize].is_none(),
+                    "overlapping run at ({x},{y}) in {rs:?}"
+                );
+                painted[y as usize][x as usize] = Some(r.color);
+            }
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let want = fr.cells[y][x].bg.map(|c| Color32::from_rgb(c.r, c.g, c.b));
+            assert_eq!(painted[y][x], want, "mismatch at ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn multiple_runs_overlapping_one_prev_run_never_overlap_or_corrupt() {
+    let red = || CellData {
+        text: " ".into(),
+        bg: vtc(200, 20, 20),
+        ..CellData::default()
+    };
+    let r0 = vec![red(); 10];
+    let mut r1 = vec![CellData::default(); 10];
+    for x in [2, 3, 6, 7] {
+        r1[x] = red();
+    }
+    let fr = frame(10, 2, vec![r0, r1]);
+    let rs = runs(&fr);
+    assert_exact_partition(&fr, &rs);
+}
+
+#[test]
+fn pseudo_random_grids_always_form_exact_non_overlapping_partition() {
+    let palette = [None, vtc(200, 30, 30), vtc(30, 180, 50), vtc(40, 80, 220)];
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for _ in 0..40 {
+        let mut cells = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let mut row = Vec::with_capacity(24);
+            for _ in 0..24 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let bg = palette[((seed >> 60) as usize) % palette.len()];
+                row.push(CellData {
+                    text: "x".into(),
+                    bg,
+                    ..CellData::default()
+                });
+            }
+            cells.push(row);
+        }
+        let fr = frame(24, 12, cells);
+        assert_exact_partition(&fr, &runs(&fr));
+    }
 }

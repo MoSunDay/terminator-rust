@@ -20,6 +20,14 @@ pub(crate) mod winops;
 
 /// Spawn sessions for every pane that lacks one; drop orphaned sessions.
 pub fn ensure_sessions(st: &AppState, sess: &mut SessionMap) {
+    // Steady-state zero-alloc fast path: when every pane in `st.panes` already
+    // has a session and the counts match, skip Vec/HashSet construction.
+    if sess.map.len() == st.panes.len()
+        && sess.retry_at.is_empty()
+        && st.panes.keys().all(|id| sess.map.contains_key(id))
+    {
+        return;
+    }
     let ids = state::all_pane_ids(st);
     let id_set: std::collections::HashSet<PaneId> = ids.iter().copied().collect();
     let stale: Vec<PaneId> = sess
@@ -52,6 +60,7 @@ pub(crate) fn spawn_pane(st: &AppState, sess: &mut SessionMap, id: PaneId) {
             session_map::START_ROWS,
             id,
             &sess.wake,
+            sess.ipc_sock.as_deref(),
         ) {
             Ok(s) => session_map::note_spawned(sess, id, s),
             Err(e) => {
@@ -131,11 +140,10 @@ pub fn do_close_pane(
         let state::WindowState { tree, ui: wui, .. } = w;
         if close_pane(tree, tab, pane).is_some() {
             panes.remove(&pane);
-            session_map::terminate(sess, pane);
+            ui.notices.remove(&pane);
+            session_map::forget_pane(sess, pane);
             wui.zoom = false;
-            if wui.pane_edit.as_ref().is_some_and(|(p, _)| *p == pane) {
-                wui.pane_edit = None;
-            }
+            winops::clear_window_pane_refs(wui, &[pane]);
             *dirty = true;
         }
         prune_tab_edit(tree, wui);
@@ -167,13 +175,12 @@ pub fn do_close_tab(
         let WindowState { tree, ui: wui, .. } = w;
         if let Some(t) = tree.tabs.get(tab) {
             let panes_to_close = layout_tree::sorted_pane_ids(&t.root);
-            for pane in panes_to_close {
+            for &pane in &panes_to_close {
                 panes.remove(&pane);
-                session_map::terminate(sess, pane);
-                if wui.pane_edit.as_ref().is_some_and(|(p, _)| *p == pane) {
-                    wui.pane_edit = None;
-                }
+                ui.notices.remove(&pane);
+                session_map::forget_pane(sess, pane);
             }
+            winops::clear_window_pane_refs(wui, &panes_to_close);
         }
         close_tab(tree, tab);
         wui.zoom = false;
@@ -265,6 +272,7 @@ pub fn do_respawn(st: &mut AppState, sess: &mut SessionMap, pane: PaneId, dirty:
             session_map::START_ROWS,
             pane,
             &sess.wake,
+            sess.ipc_sock.as_deref(),
         ) {
             Ok(s) => session_map::note_spawned(sess, pane, s),
             Err(e) => {
@@ -299,18 +307,7 @@ pub fn auto_degrade(st: &mut AppState, sess: &mut SessionMap, dirty: &mut bool) 
             m.degraded = true;
         }
         session_map::terminate(sess, id);
-        if let Some(m) = st.panes.get(&id) {
-            if let Ok(s) = session_map::spawn_meta(
-                m,
-                &st.theme_name,
-                session_map::START_COLS,
-                session_map::START_ROWS,
-                id,
-                &sess.wake,
-            ) {
-                session_map::note_spawned(sess, id, s);
-            }
-        }
+        spawn_pane(st, sess, id);
         *dirty = true;
     }
 }
@@ -380,7 +377,10 @@ pub fn close_exited(st: &mut AppState, sess: &mut SessionMap, ui: &mut UiState, 
             sess.exited_seen.remove(id);
         }
     }
-    let prev_active = st.active;
+    if sess.exited_seen.is_empty() {
+        return;
+    }
+    let prev_win_id = st.win().map(|w| w.id);
     loop {
         let hit = st.windows.iter().enumerate().find_map(|(wi, w)| {
             w.tree.tabs.iter().enumerate().find_map(|(ti, t)| {
@@ -396,7 +396,9 @@ pub fn close_exited(st: &mut AppState, sess: &mut SessionMap, ui: &mut UiState, 
         st.active = wi;
         do_close_pane(st, sess, ui, ti, pane, dirty);
     }
-    st.active = prev_active;
+    st.active = prev_win_id
+        .and_then(|id| st.windows.iter().position(|w| w.id == id))
+        .unwrap_or_else(|| st.focus.min(st.windows.len().saturating_sub(1)));
 }
 
 pub fn apply_action(
@@ -602,190 +604,6 @@ mod close_tab_tests {
 }
 
 #[cfg(test)]
+mod close_exited_tests;
+#[cfg(test)]
 mod move_pane_tests;
-#[cfg(test)]
-#[cfg(test)]
-mod close_exited_tests {
-    use super::*;
-    use crate::state::{fresh_state, split_tree_pane, ui_state};
-    use std::time::Duration;
-    use vt_pane::{task as vtask, SessionOpts};
-
-    /// A real short-lived session that has already exited.
-    fn dead_session(status: i32) -> vt_pane::Session {
-        let code = status.to_string();
-        let opts = SessionOpts {
-            cols: 10,
-            rows: 5,
-            argv: vec!["/bin/sh".into(), "-c".into(), format!("exit {code}")],
-            env: Vec::new(),
-            scrollback_lines: 100,
-            dark: true,
-            wake: None,
-        };
-        let mut s = vtask::spawn_session(&opts).expect("spawn sh");
-        for _ in 0..250 {
-            let _ = vtask::pump(&mut s);
-            if s.exit.is_some() {
-                assert_eq!(s.exit, Some(status));
-                return s;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("test session never exited");
-    }
-
-    /// One window, one tab, panes 1|2 split, both with live meta.
-    fn split_state() -> (AppState, SessionMap, UiState) {
-        let mut st = fresh_state();
-        let _ = split_tree_pane(&mut st, 0, 1, Axis::Vertical);
-        (st, session_map::session_map(), ui_state())
-    }
-
-    /// Mark a pane's session as exited past the grace window.
-    fn ripen(sess: &mut SessionMap, pane: PaneId, status: i32) {
-        sess.map.insert(pane, dead_session(status));
-        sess.exited_seen.insert(
-            pane,
-            Instant::now() - session_map::EXIT_GRACE - Duration::from_millis(50),
-        );
-    }
-
-    #[test]
-    fn exited_pane_closes_after_grace_and_keeps_sibling() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        ripen(&mut sess, 1, 0);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(dirty, "state change must be persisted");
-        assert!(!st.panes.contains_key(&1), "corpse pane removed");
-        assert!(!sess.map.contains_key(&1), "corpse session removed");
-        assert!(!sess.exited_seen.contains_key(&1));
-        assert!(st.panes.contains_key(&2), "sibling untouched");
-        assert_eq!(st.windows[0].tree.tabs.len(), 1);
-        assert!(!ui.quitting);
-        assert_eq!(st.active, 0, "active pointer restored");
-    }
-
-    #[test]
-    fn exit_within_grace_lingers_one_cycle() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        sess.map.insert(1, dead_session(0)); // first sight: no seen-marker yet
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(
-            st.panes.contains_key(&1),
-            "pane must survive the first frame after the exit"
-        );
-        assert!(sess.exited_seen.contains_key(&1), "exit was timestamped");
-        // Instantly die + instantly close would fork-loop the respawn.
-    }
-
-    #[test]
-    fn last_pane_exit_quits_the_app() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        // remove pane 2's tab membership by closing via the tree directly
-        let _ = layout_tree::close_pane(&mut st.windows[0].tree, 0, 2);
-        st.panes.remove(&2);
-        ripen(&mut sess, 1, 0);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(st.windows[0].tree.tabs.is_empty());
-        assert!(ui.quitting, "only window + last pane => quit");
-    }
-
-    /// A non-degraded remote pane kind (the only one auto_degrade owns).
-    fn remote_kind() -> PaneKind {
-        PaneKind::Remote(remote::RemoteTarget {
-            label: "lab".to_string(),
-            host: "localhost".to_string(),
-            user: None,
-            port: None,
-            session_name: "e2e".to_string(),
-        })
-    }
-
-    #[test]
-    fn exit42_marker_is_left_for_auto_degrade() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        if let Some(m) = st.panes.get_mut(&1) {
-            m.kind = remote_kind();
-        }
-        ripen(&mut sess, 1, EXIT_NO_KEEPER);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(st.panes.contains_key(&1), "degrade path owns exit 42");
-        assert!(sess.map.contains_key(&1));
-        assert!(
-            !sess.exited_seen.contains_key(&1),
-            "keep-alive pane holds no grace deadline (zero-delay wake spin)"
-        );
-    }
-
-    /// Keep-alive panes (remote connection drop waiting for `reconnect`)
-    /// are kept AND must not hold an `exited_seen` entry.
-    #[test]
-    fn disconnect_pane_is_kept_without_a_grace_deadline() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        if let Some(m) = st.panes.get_mut(&1) {
-            m.kind = remote_kind();
-        }
-        ripen(&mut sess, 1, remote::EXIT_SSH_FAIL);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(
-            st.panes.contains_key(&1),
-            "disconnect pane is kept for reattachment"
-        );
-        assert!(sess.map.contains_key(&1));
-        assert!(
-            !sess.exited_seen.contains_key(&1),
-            "no overdue grace -> no Duration::ZERO cadence wake"
-        );
-    }
-
-    /// Exit 42 from anything auto_degrade can NOT act on (local shell,
-    /// already-degraded remote) is just a dead shell: auto-close it.
-    #[test]
-    fn local_exit42_closes_like_any_dead_shell() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        ripen(&mut sess, 1, EXIT_NO_KEEPER);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(
-            !st.panes.contains_key(&1),
-            "local exit 42 is no degrade marker"
-        );
-        assert!(!sess.map.contains_key(&1));
-        assert!(st.panes.contains_key(&2), "sibling untouched");
-    }
-
-    #[test]
-    fn degraded_remote_exit42_closes() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        if let Some(m) = st.panes.get_mut(&1) {
-            m.kind = remote_kind();
-            m.degraded = true;
-        }
-        ripen(&mut sess, 1, EXIT_NO_KEEPER);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert!(!st.panes.contains_key(&1), "already degraded, no hand-off");
-        assert!(!sess.map.contains_key(&1));
-    }
-
-    #[test]
-    fn secondary_last_exit_removes_only_that_window() {
-        let (mut st, mut sess, mut ui) = split_state();
-        let mut dirty = false;
-        crate::windows::spawn(&mut st, &mut sess, &mut dirty);
-        assert_eq!(st.windows.len(), 2);
-        let gone = layout_tree::sorted_pane_ids(&st.windows[1].tree.tabs[0].root)[0];
-        ripen(&mut sess, gone, 0);
-        close_exited(&mut st, &mut sess, &mut ui, &mut dirty);
-        assert_eq!(st.windows.len(), 1, "secondary removed itself");
-        assert!(!ui.quitting, "root keeps the app alive");
-        assert!(st.panes.contains_key(&1) && st.panes.contains_key(&2));
-        assert_eq!(st.focus, 0, "focus retargeted to root");
-    }
-}
