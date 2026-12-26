@@ -212,6 +212,45 @@ pub(super) fn wheel_px(unit: egui::MouseWheelUnit, delta: egui::Vec2, step: f32)
     }
 }
 
+/// Drop hit rect for the trailing `+` button during a pane drag: spans the
+/// full chip-row height vertically and adds a small horizontal apron so
+/// dropping a pane on `+` feels forgiving without stealing pixels from
+/// an overflowing chip strip.
+pub(super) fn new_tab_drop_rect(
+    btn: Rect,
+    row: Rect,
+    row_inset: f32,
+    s: f32,
+    overflow: f32,
+) -> Rect {
+    let left_pad = if overflow > 0.0 { 0.0 } else { 2.0 * s };
+    let top = (row.top() + row_inset).min(btn.top());
+    let bottom = (row.bottom() - row_inset).max(btn.bottom());
+    Rect::from_min_max(
+        pos2(btn.left() - left_pad, top),
+        pos2(btn.right() + 2.0 * s, bottom),
+    )
+}
+
+/// Hit-test a pointer position against the visible chip rects clipped to
+/// `strip_span` (strict `< strip_span.right()` so a scrolled-off chip
+/// parked behind the `+` button never steals drops meant for `+`).
+pub(super) fn hit_chip(
+    pos: Option<egui::Pos2>,
+    strip_span: Rect,
+    chip_rects: &[(Rect, usize)],
+) -> Option<(Rect, usize)> {
+    let p = pos?;
+    if p.x < strip_span.left()
+        || p.x >= strip_span.right()
+        || p.y < strip_span.top()
+        || p.y > strip_span.bottom()
+    {
+        return None;
+    }
+    chip_rects.iter().copied().find(|(r, _)| r.contains(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +393,47 @@ mod tests {
         assert!(infos[0].editing);
         assert!(infos[0].galley.is_none());
         assert_eq!(infos[0].width, m.chip_edit_w);
+    }
+
+    #[test]
+    fn hit_chip_respects_strip_right_boundary() {
+        let strip = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 36.0));
+        let chips = [
+            (Rect::from_min_max(pos2(0.0, 4.0), pos2(60.0, 32.0)), 0),
+            // Partially scrolled past strip.right() (hiding behind '+').
+            (Rect::from_min_max(pos2(65.0, 4.0), pos2(130.0, 32.0)), 1),
+        ];
+        assert_eq!(
+            hit_chip(Some(pos2(30.0, 18.0)), strip, &chips).map(|(_, i)| i),
+            Some(0)
+        );
+        assert_eq!(
+            hit_chip(Some(pos2(99.0, 18.0)), strip, &chips).map(|(_, i)| i),
+            Some(1)
+        );
+        assert_eq!(
+            hit_chip(Some(pos2(100.0, 18.0)), strip, &chips),
+            None,
+            "at or past strip.right() belongs to '+' and trailing buttons"
+        );
+        assert_eq!(hit_chip(Some(pos2(115.0, 18.0)), strip, &chips), None);
+    }
+
+    #[test]
+    fn new_tab_drop_rect_expands_vertically_and_guards_overflow_left_edge() {
+        let row = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 36.0));
+        let btn = Rect::from_min_size(pos2(200.0, 10.0), vec2(16.0, 16.0));
+        let r_fit = new_tab_drop_rect(btn, row, 4.0, 1.0, 0.0);
+        assert_eq!(r_fit.left(), 198.0);
+        assert_eq!(r_fit.right(), 218.0);
+        assert_eq!(r_fit.top(), 4.0);
+        assert_eq!(r_fit.bottom(), 32.0);
+        let r_over = new_tab_drop_rect(btn, row, 4.0, 1.0, 50.0);
+        assert_eq!(
+            r_over.left(),
+            200.0,
+            "overflow keeps left edge flush with '+'"
+        );
+        assert_eq!(r_over.right(), 218.0);
     }
 }

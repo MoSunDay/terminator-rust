@@ -5,7 +5,7 @@ mod chips;
 use egui::{pos2, vec2, Align2, Id, Key, Rect, Sense, TextEdit, Ui};
 use theme::Palette;
 
-use crate::actions::winops;
+use crate::actions::{self, winops};
 use crate::render::colors::{self, to_c32};
 use crate::render::tokens;
 use crate::state::{self, AppState, CloseDialog, Data, WindowState};
@@ -13,8 +13,8 @@ use crate::ui::chrome::{self, Metrics};
 use crate::ui::{tabs_widgets, xdrag};
 
 use self::chips::{
-    chip_label, clamp_scroll, dwell_step, ensure_visible, ghost_chip, measure, wheel_px,
-    CHIP_RADIUS,
+    chip_label, clamp_scroll, dwell_step, ensure_visible, ghost_chip, hit_chip, measure,
+    new_tab_drop_rect, wheel_px, CHIP_RADIUS,
 };
 
 /// Render the single-row chrome bar: tab chips + trailing buttons, with
@@ -35,8 +35,10 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
     // moves the window - this IS the title-bar replacement. Registered
     // first so widgets added later (and thus on top) keep their clicks;
     // drags fall through to this background.
-    // A chip reorder drag owns the pointer: no window move then.
-    let chip_reorder = d.st.win().is_some_and(|w| w.ui.tab_drag.is_some());
+    // A chip reorder or pane move owns the pointer: no window move then.
+    let drag_owns_pointer =
+        d.st.win()
+            .is_some_and(|w| w.ui.tab_drag.is_some() || w.ui.pane_drag.is_some());
     // click_and_drag: double-click-to-maximize needs the click half of
     // the sense; the drag half keeps the window-move gesture.
     // Sense::CLICK | DRAG (not Sense::click_and_drag): the FOCUSABLE bit
@@ -50,7 +52,7 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
     );
     if drag.double_clicked() {
         tabs_widgets::send_toggle_enlarge(ui.ctx());
-    } else if !chip_reorder {
+    } else if !drag_owns_pointer {
         // Window move only after a REAL drag (see ui::arm_window_drag):
         // micro-drift clicks must stay plain clicks so the WM keeps
         // activating the window on click.
@@ -248,10 +250,14 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
                 Id::new("tab_chip").with(win_id).with(i),
                 Sense::CLICK | Sense::DRAG,
             );
+            let pane_dragging = st.win().is_some_and(|w| w.ui.pane_drag.is_some());
             // Chrome behavior: a drag also selects the tab. The latch is
             // keyed by the tab anchor, immune to the index shifts the
             // reorder itself causes.
-            if tab_drag.is_none() && resp.drag_started_by(egui::PointerButton::Primary) {
+            if tab_drag.is_none()
+                && !pane_dragging
+                && resp.drag_started_by(egui::PointerButton::Primary)
+            {
                 if let Some(px) = ui.input(|i| i.pointer.interact_pos()).map(|p| p.x) {
                     if let Some(w) = st.win_mut() {
                         w.ui.tab_drag = Some(state::TabDrag {
@@ -336,7 +342,7 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
             }
             if close_resp.clicked() {
                 close_tab = Some(anchor);
-            } else if resp.clicked() && !selected {
+            } else if !pane_dragging && resp.clicked() && !selected {
                 if let Some(w) = st.win_mut() {
                     w.tree.active_tab = i;
                     w.ui.zoom = false;
@@ -370,44 +376,103 @@ fn tab_row(ui: &mut Ui, d: &mut Data, pal: &Palette, m: &Metrics) {
         let group_left = (row.left() + total_w + m.group_pad - scroll)
             .clamp(row.left(), (row.right() - m.reserve).max(row.left()));
         let group_top = row.center().y - m.icon * 0.5;
-        tabs_widgets::trailing_buttons(ui, pos2(group_left, group_top), st, sess, pal, dirty, m);
+        let new_tab_rect = Rect::from_min_size(pos2(group_left, group_top), vec2(m.icon, m.icon));
+        let new_tab_drop = new_tab_drop_rect(new_tab_rect, row, m.row_inset, m.s, overflow);
+
+        // Pre-compute pane-drag hover over chips / '+' so trailing_buttons
+        // paints the '+' drop highlight underneath the '+' glyph.
+        let pd = st.win().and_then(|w| w.ui.pane_drag);
+        let pos = ui.input(|i| i.pointer.interact_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let drag_src = pd.and_then(|pd| {
+            st.win().and_then(|w| {
+                w.tree
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| layout_tree::contains_pane(&t.root, pd.pane))
+                    .map(|(i, t)| (i, layout_tree::pane_count(&t.root), w.tree.tabs.len()))
+            })
+        });
+        let hover_hit = pd
+            .is_some()
+            .then(|| hit_chip(pos, strip_span, &chip_rects))
+            .flatten();
+        let can_drop_new_tab =
+            drag_src.is_some_and(|(_, src_panes, tab_count)| src_panes >= 2 || tab_count >= 2);
+        let over_new_tab = pd.is_some()
+            && can_drop_new_tab
+            && hover_hit.is_none()
+            && pos.is_some_and(|p| new_tab_drop.contains(p));
+
+        tabs_widgets::trailing_buttons(
+            ui,
+            pos2(group_left, group_top),
+            st,
+            sess,
+            dirty,
+            m,
+            over_new_tab,
+        );
         tabs_widgets::edge_cells(ui, row.right(), st, m);
-        // Pane-move cross-tab targeting: dwelling on another tab's chip for
-        // a beat switches the active tab mid-drag (browser-style) — the
-        // drop zones then come from THAT tab's panes and the pane
-        // migrates there. Chip rects are translated vrects, so keep the
-        // dwell ring clipped to the strip (it must not ride over the
-        // pinned chrome when the hovered chip is half scrolled out).
+        // Pane-move tab-bar targeting:
+        // - Releasing on another tab's chip drops the pane directly into
+        //   that tab (closing the source tab if it became empty).
+        // - Dwelling on another tab's chip switches the active tab mid-drag
+        //   so the user can drop into a specific split zone below.
+        // - Releasing on '+' opens a new tab holding the dragged pane
+        //   (closing the source tab if it became empty).
+        // Keep the chip ring clipped to `strip_span` so scrolled chips
+        // never paint over pinned chrome.
         ui.set_clip_rect(saved_clip.intersect(strip_span));
-        if let Some(pd) = st.win().and_then(|w| w.ui.pane_drag) {
+        if let Some(pd) = pd {
             let now = ui.input(|i| i.time);
-            let pos = ui.input(|i| i.pointer.interact_pos());
-            let hover_hit =
-                pos.and_then(|p| chip_rects.iter().copied().find(|(r, _)| r.contains(p)));
-            let hover = hover_hit.map(|(_, i)| i);
+            let src_tab = drag_src.map(|(i, _, _)| i);
             let active = st.win().map(|w| w.tree.active_tab).unwrap_or(0);
-            let (dwell, switch) = dwell_step(hover, pd.dwell, active, now);
-            // Drop-target affordance: the hovered chip of a NON-active tab
-            // gets an accent ring while the dwell is pending.
-            if let Some((rect, _)) = hover_hit.filter(|(_, i)| *i != active) {
-                ui.painter().rect_stroke(
-                    rect,
-                    CHIP_RADIUS,
-                    egui::Stroke::new(1.5 * m.s, to_c32(pal.block_highlight)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if let Some(w) = st.win_mut() {
-                if switch {
-                    if let Some((_, i)) = hover_hit {
-                        w.tree.active_tab = i;
-                        w.ui.zoom = false;
-                        w.ui.pane_drag = Some(state::PaneDrag { dwell: None, ..pd });
-                        *dirty = true; // active_tab is persisted
+            if let Some((rect, hover_tab)) = hover_hit {
+                let is_other_tab = Some(hover_tab) != src_tab;
+                if is_other_tab || hover_tab != active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        CHIP_RADIUS,
+                        egui::Stroke::new(1.5 * m.s, to_c32(pal.block_highlight)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if !primary_down {
+                    if is_other_tab {
+                        actions::do_move_pane_to_tab(st, pd.pane, hover_tab, dirty);
+                    }
+                    if let Some(w) = st.win_mut() {
+                        w.ui.pane_drag = None;
                     }
                 } else {
-                    w.ui.pane_drag = Some(state::PaneDrag { dwell, ..pd });
+                    let (dwell, switch) = dwell_step(Some(hover_tab), pd.dwell, active, now);
+                    if let Some(w) = st.win_mut() {
+                        if switch {
+                            w.tree.active_tab = hover_tab;
+                            w.ui.zoom = false;
+                            w.ui.pane_drag = Some(state::PaneDrag { dwell: None, ..pd });
+                            *dirty = true; // active_tab is persisted
+                        } else {
+                            w.ui.pane_drag = Some(state::PaneDrag { dwell, ..pd });
+                        }
+                    }
                 }
+            } else if over_new_tab {
+                if !primary_down {
+                    actions::do_move_pane_to_new_tab(st, pd.pane, dirty);
+                    if let Some(w) = st.win_mut() {
+                        w.ui.pane_drag = None;
+                    }
+                } else if let Some(w) = st.win_mut() {
+                    w.ui.pane_drag = Some(state::PaneDrag { dwell: None, ..pd });
+                }
+            } else if let Some(w) = st.win_mut() {
+                w.ui.pane_drag = Some(state::PaneDrag { dwell: None, ..pd });
+            }
+            if primary_down {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }
         ui.set_clip_rect(saved_clip);

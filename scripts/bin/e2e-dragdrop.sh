@@ -24,9 +24,17 @@
 #   D7: dwell-switch to the other tab and drop on the target pane's
 #       exact CENTER: the two panes swap leaf slots ACROSS tabs (pure
 #       id swap, no re-split).
-#   D8: drag the LAST pane of a tab away (ctrl held through the press:
-#       a lone pane's bare header drag would move the OS window): the
-#       emptied source tab closes itself.
+#   D8: drag the LAST pane of a tab away (ctrl held through the press):
+#       the emptied source tab closes itself.
+#   D9: PLAIN drag a pane header onto the '+' (new tab) button: detaches
+#       the pane into a freshly opened active tab.
+#   D10: PLAIN drag (no Ctrl!) the LONE pane of a single-pane tab
+#        directly onto another tab's chip and release (<0.4s, no dwell):
+#        the pane migrates into that tab and the emptied source tab
+#        closes itself.
+#   D11: PLAIN drag (no Ctrl!) a lone pane via chip dwell onto a target
+#        pane's Left edge: proves single-pane tabs also work with
+#        dwell-to-zone cross-tab placement without Ctrl.
 #   D4: the app is still alive after all gestures; Ctrl+Shift+Q quits it.
 # Preset (persist.rs serde tags, ids remapped on load in preorder): one
 # window, tab "alpha" = v-split 0.5 with panes 1,2, tab "beta" = pane 3.
@@ -352,6 +360,102 @@ ok = (titles == ["beta"] and len(w["tabs"]) == 1 and w["active_tab"] == 0
 print(f"D8 titles {titles} active {w['active_tab']}")
 print(f"D8 root {root} focused {w['tabs'][0]['focused']} "
       f"[{'OK' if ok else 'FAIL'}]")
+sys.exit(0 if ok else 1)
+PY
+
+# --- D9: plain-drag a pane onto '+' opens a new tab -----------------------
+step "D9: plain-drag pane 1 onto '+' opens a new tab"
+scan_active_chip d9 || fail "active-chip scan failed before D9"
+PLUSX=$((CHIP_R + 16))            # group_pad (8) + half icon (8)
+echo "D9 '+' drop target x=$PLUSX y=$CHIPY (chip_r=$CHIP_R)"
+xdotool mousemove $((AX + AW * 3 / 4)) "$HY1"   # pane 1 = right half of beta
+sleep 0.3
+xdotool mousedown 1
+sleep 0.2
+xdotool mousemove "$PLUSX" "$CHIPY"
+sleep 0.4
+xdotool mouseup 1
+sleep 0.8
+e2e_state "$STATE" <<'PY'
+titles = [t["title"] for t in w["tabs"]]
+beta = shape(w["tabs"][0]["root"])
+newt = shape(w["tabs"][1]["root"]) if len(w["tabs"]) > 1 else None
+ok = (titles == ["beta", "shell"] and w["active_tab"] == 1
+      and beta["axis"] == "v" and abs(beta["ratio"] - 0.5) <= 0.01
+      and beta["first"] == 3 and beta["second"] == 2
+      and newt == 1 and w["tabs"][1]["focused"] == 1)
+print(f"D9 titles {titles} active {w['active_tab']} beta {beta} new {newt} "
+      f"[{'OK' if ok else 'FAIL'}]")
+sys.exit(0 if ok else 1)
+PY
+
+# --- D10: plain-drag lone pane onto another tab chip closes source tab ----
+step "D10: plain-drag lone pane 1 directly onto beta chip (no Ctrl, no dwell)"
+e2e_assert_tabs "D10 precondition" beta shell 1
+scan_active_chip d10 || fail "active-chip scan failed before D10"
+BETAX=$((CHIP_L - 30))            # inside the "beta [2]" chip
+xdotool mousemove $((AX + AW / 2)) "$HY1"       # fullscreen lone pane 1 header
+sleep 0.3
+xdotool mousedown 1                             # NO Ctrl: plain drag on lone pane
+sleep 0.2
+xdotool mousemove "$BETAX" "$CHIPY"
+sleep 0.15                                      # <0.4s dwell: direct chip drop
+xdotool mouseup 1
+sleep 0.8
+e2e_state "$STATE" <<'PY'
+titles = [t["title"] for t in w["tabs"]]
+root = shape(w["tabs"][0]["root"])
+inner = root["first"]             # pane 1 attached right of beta's focused pane 3
+ok = (titles == ["beta"] and len(w["tabs"]) == 1 and w["active_tab"] == 0
+      and root["axis"] == "v" and abs(root["ratio"] - 0.5) <= 0.01
+      and root["second"] == 2
+      and inner["axis"] == "v" and abs(inner["ratio"] - 0.5) <= 0.01
+      and inner["first"] == 3 and inner["second"] == 1
+      and w["tabs"][0]["focused"] == 1)
+print(f"D10 titles {titles} active {w['active_tab']} root {root} "
+      f"focused {w['tabs'][0]['focused']} [{'OK' if ok else 'FAIL'}]")
+sys.exit(0 if ok else 1)
+PY
+
+# --- D11: plain-drag lone pane via dwell -> pane Left zone ----------------
+step "D11: plain-drag lone pane via dwell onto pane Left edge (no Ctrl)"
+# First split pane 2 off to '+' so we have a fresh single-pane tab.
+scan_active_chip d11a || fail "active-chip scan failed before D11a"
+PLUSX=$((CHIP_R + 16))
+xdotool mousemove $((AX + AW * 3 / 4)) "$HY1"   # pane 2 = right half of beta
+sleep 0.3
+xdotool mousedown 1
+sleep 0.2
+xdotool mousemove "$PLUSX" "$CHIPY"
+sleep 0.4
+xdotool mouseup 1
+sleep 0.8
+e2e_assert_tabs "D11 mid" beta shell 1
+scan_active_chip d11b || fail "active-chip scan failed before D11b"
+BETAX=$((CHIP_L - 30))
+# Plain drag lone pane 2 (no Ctrl!), dwell on beta chip, drop on pane 3's Left edge.
+xdotool mousemove $((AX + AW / 2)) "$HY1"
+sleep 0.3
+xdotool mousedown 1
+sleep 0.2
+xdotool mousemove "$BETAX" "$CHIPY"
+sleep 1.0                                       # >=0.4s dwell switches to beta
+xdotool mousemove $((AX + AW * 10 / 100)) "$MIDY"  # Left edge of pane 3
+sleep 0.6
+xdotool mouseup 1
+sleep 0.8
+e2e_state "$STATE" <<'PY'
+titles = [t["title"] for t in w["tabs"]]
+root = shape(w["tabs"][0]["root"])
+inner = root["first"]             # pane 2 landed left of pane 3
+ok = (titles == ["beta"] and len(w["tabs"]) == 1 and w["active_tab"] == 0
+      and root["axis"] == "v" and abs(root["ratio"] - 0.5) <= 0.01
+      and root["second"] == 1
+      and inner["axis"] == "v" and abs(inner["ratio"] - 0.5) <= 0.01
+      and inner["first"] == 2 and inner["second"] == 3
+      and w["tabs"][0]["focused"] == 2)
+print(f"D11 titles {titles} active {w['active_tab']} root {root} "
+      f"focused {w['tabs'][0]['focused']} [{'OK' if ok else 'FAIL'}]")
 sys.exit(0 if ok else 1)
 PY
 

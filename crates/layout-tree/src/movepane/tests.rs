@@ -385,3 +385,43 @@ fn cross_tab_rejects_same_tab_and_missing_panes() {
     assert_eq!(tree.tabs[1].focused, 3);
     assert_eq!(tree.active_tab, 0);
 }
+
+#[test]
+fn move_pane_to_new_tab_detaches_from_split_and_activates() {
+    let mut tree = two_panes(); // tab0 = v(1 | 2), focused 2
+    assert!(move_pane_to_new_tab(&mut tree, 0, 2, "shell"));
+    assert_eq!(tree.tabs.len(), 2);
+    assert_eq!(tree.tabs[0].root, Node::Pane { id: 1 });
+    assert_eq!(tree.tabs[0].focused, 1);
+    assert_eq!(tree.tabs[1].title, "shell");
+    assert_eq!(tree.tabs[1].root, Node::Pane { id: 2 });
+    assert_eq!(tree.tabs[1].focused, 2);
+    assert_eq!(tree.active_tab, 1);
+}
+
+#[test]
+fn move_pane_to_new_tab_closes_emptied_source_tab() {
+    let mut tree = new_tree("a"); // tab0 = Pane{1}
+    new_tab(&mut tree, "b"); // tab1 = Pane{2}
+    tree.active_tab = 0;
+    assert!(move_pane_to_new_tab(&mut tree, 0, 1, "a"));
+    assert_eq!(tree.tabs.len(), 2);
+    assert_eq!(tree.tabs[0].title, "b");
+    assert_eq!(tree.tabs[0].root, Node::Pane { id: 2 });
+    assert_eq!(tree.tabs[1].title, "a");
+    assert_eq!(tree.tabs[1].root, Node::Pane { id: 1 });
+    assert_eq!(tree.tabs[1].focused, 1);
+    assert_eq!(tree.active_tab, 1);
+}
+
+#[test]
+fn move_pane_to_new_tab_rejects_sole_pane_of_sole_tab_and_invalid() {
+    let mut tree = new_tree("only");
+    assert!(!move_pane_to_new_tab(&mut tree, 0, 1, "shell"));
+    assert!(!move_pane_to_new_tab(&mut tree, 0, 99, "shell"));
+    assert!(!move_pane_to_new_tab(&mut tree, 5, 1, "shell"));
+    assert_eq!(tree.tabs.len(), 1);
+    assert_eq!(tree.tabs[0].title, "only");
+    assert_eq!(tree.tabs[0].root, Node::Pane { id: 1 });
+    assert_eq!(tree.active_tab, 0);
+}

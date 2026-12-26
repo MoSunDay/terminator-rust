@@ -3,7 +3,7 @@
 use super::surgery::{attach_next_to, swap_leaf_ids};
 use super::DropZone;
 use crate::tabs::{close_tab, remove_pane_node};
-use crate::tree::{contains_pane, LayoutTree, Node, PaneId};
+use crate::tree::{contains_pane, pane_count, LayoutTree, Node, PaneId, Tab};
 
 /// Zero-allocation fallback focus lookup matching `close_pane`: greatest pane
 /// id strictly below `moved`, else smallest pane id in `node`.
@@ -95,5 +95,45 @@ pub fn move_pane_across_tabs(
     }
     tree.tabs[to_idx].focused = pane;
     tree.active_tab = to_idx;
+    true
+}
+
+/// Detach `pane` from `from_tab` into a newly appended tab titled `title`
+/// (focused on `pane` and made active). When `pane` was the source tab's
+/// last pane, the emptied source tab closes; if it was also the window's
+/// only tab, this is a no-op and returns `false` (tree unchanged).
+/// Pure tree surgery — sessions and pane meta follow `pane`.
+pub fn move_pane_to_new_tab(
+    tree: &mut LayoutTree,
+    from_tab: usize,
+    pane: PaneId,
+    title: &str,
+) -> bool {
+    if from_tab >= tree.tabs.len() || !contains_pane(&tree.tabs[from_tab].root, pane) {
+        return false;
+    }
+    if pane_count(&tree.tabs[from_tab].root) == 1 && tree.tabs.len() == 1 {
+        return false;
+    }
+    let old_root = std::mem::replace(&mut tree.tabs[from_tab].root, Node::Pane { id: pane });
+    match remove_pane_node(old_root, pane) {
+        Some(rest) => {
+            if tree.tabs[from_tab].focused == pane {
+                if let Some(id) = fallback_focus(&rest, pane) {
+                    tree.tabs[from_tab].focused = id;
+                }
+            }
+            tree.tabs[from_tab].root = rest;
+        }
+        None => {
+            close_tab(tree, from_tab);
+        }
+    }
+    tree.tabs.push(Tab {
+        title: title.to_string(),
+        root: Node::Pane { id: pane },
+        focused: pane,
+    });
+    tree.active_tab = tree.tabs.len() - 1;
     true
 }

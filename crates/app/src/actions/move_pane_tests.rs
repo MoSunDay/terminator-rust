@@ -224,3 +224,102 @@ fn pane_missing_everywhere_is_a_noop() {
     assert_eq!(after, before);
     assert!(!dirty, "rejected move leaves the dirty flag alone");
 }
+
+#[test]
+fn move_pane_to_tab_closes_emptied_single_pane_source_tab() {
+    let mut st = two_tab_state();
+    let mut dirty = false;
+    // Pane 3 is the only pane in tab "b" (index 1); drop it directly on
+    // tab "a" (index 0, focused pane 1).
+    do_move_pane_to_tab(&mut st, 3, 0, &mut dirty);
+    assert_eq!(
+        st.windows[0].tree.tabs.len(),
+        1,
+        "emptied single-pane source tab closes"
+    );
+    assert_eq!(st.windows[0].tree.tabs[0].title, "a");
+    assert_eq!(
+        st.windows[0].tree.tabs[0].root,
+        layout_tree::Node::Split {
+            axis: Axis::Vertical,
+            ratio: 0.5,
+            first: Box::new(layout_tree::Node::Split {
+                axis: Axis::Vertical,
+                ratio: 0.5,
+                first: Box::new(layout_tree::Node::Pane { id: 1 }),
+                second: Box::new(layout_tree::Node::Pane { id: 3 }),
+            }),
+            second: Box::new(layout_tree::Node::Pane { id: 2 }),
+        }
+    );
+    assert_eq!(st.windows[0].tree.tabs[0].focused, 3);
+    assert_eq!(st.windows[0].tree.active_tab, 0);
+    assert!(dirty);
+}
+
+#[test]
+fn move_pane_to_same_tab_is_a_noop() {
+    let mut st = two_tab_state();
+    let before = st.windows[0].tree.tabs[0].root.clone();
+    let mut dirty = false;
+    do_move_pane_to_tab(&mut st, 1, 0, &mut dirty);
+    assert_eq!(st.windows[0].tree.tabs[0].root, before);
+    assert!(!dirty);
+}
+
+#[test]
+fn move_pane_to_new_tab_splits_off_and_uses_manual_title() {
+    let mut st = two_pane_state();
+    st.panes
+        .insert(2, crate::state::new_pane_meta(PaneKind::Local));
+    st.panes.get_mut(&2).unwrap().manual_title = Some("logs".into());
+    st.windows[0].ui.zoom = true;
+    let mut dirty = false;
+    do_move_pane_to_new_tab(&mut st, 2, &mut dirty);
+    assert_eq!(st.windows[0].tree.tabs.len(), 2);
+    assert_eq!(
+        st.windows[0].tree.tabs[0].root,
+        layout_tree::Node::Pane { id: 1 }
+    );
+    assert_eq!(st.windows[0].tree.tabs[1].title, "logs");
+    assert_eq!(
+        st.windows[0].tree.tabs[1].root,
+        layout_tree::Node::Pane { id: 2 }
+    );
+    assert_eq!(st.windows[0].tree.tabs[1].focused, 2);
+    assert_eq!(st.windows[0].tree.active_tab, 1);
+    assert!(!st.windows[0].ui.zoom);
+    assert!(dirty);
+}
+
+#[test]
+fn move_pane_to_new_tab_closes_emptied_source_and_preserves_title() {
+    let mut st = two_tab_state();
+    // Tab 1 ("b") has a single pane 3; tab 0 ("a") has panes 1,2.
+    // Reorder so "b" is first, then drop pane 3 on '+'.
+    layout_tree::move_tab(&mut st.windows[0].tree, 1, 0);
+    let mut dirty = false;
+    do_move_pane_to_new_tab(&mut st, 3, &mut dirty);
+    assert_eq!(st.windows[0].tree.tabs.len(), 2);
+    assert_eq!(st.windows[0].tree.tabs[0].title, "a");
+    assert_eq!(st.windows[0].tree.tabs[1].title, "b");
+    assert_eq!(
+        st.windows[0].tree.tabs[1].root,
+        layout_tree::Node::Pane { id: 3 }
+    );
+    assert_eq!(st.windows[0].tree.active_tab, 1);
+    assert!(dirty);
+}
+
+#[test]
+fn move_pane_to_new_tab_on_sole_pane_sole_tab_is_a_noop() {
+    let mut st = fresh_state();
+    let mut dirty = false;
+    do_move_pane_to_new_tab(&mut st, 1, &mut dirty);
+    assert_eq!(st.windows[0].tree.tabs.len(), 1);
+    assert_eq!(
+        st.windows[0].tree.tabs[0].root,
+        layout_tree::Node::Pane { id: 1 }
+    );
+    assert!(!dirty);
+}

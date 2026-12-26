@@ -72,23 +72,32 @@ pub fn show(
     // this background).
     let drag = ui.interact(rect, Id::new("pane_header_drag").with(pane), Sense::DRAG);
     // A primary press on the header becomes a pane MOVE (drop target
-    // tracked per frame in screen(); dropping on a sibling edge flips
-    // the split axis) whenever the tab has another pane to rearrange
-    // against or Ctrl forces it; a lone pane has nothing to rearrange,
-    // so its header keeps the OS-window drag. Never while a pane drag
-    // already owns the pointer.
+    // tracked per frame in screen() and tabs.rs) whenever the tab has
+    // another pane to rearrange against, the window has another tab to
+    // migrate this lone pane into, or Ctrl forces it; only a lone pane
+    // in the window's sole tab keeps the OS-window drag. Never while a
+    // pane or tab drag already owns the pointer.
     let pane_dragging = st
         .win()
         .is_some_and(|w| w.ui.pane_drag.is_some_and(|pd| pd.pane == pane));
-    let tab_panes = st
+    let (tab_panes, tab_count) = st
         .win()
-        .and_then(|w| w.tree.tabs.get(tab))
-        .map(|t| layout_tree::pane_count(&t.root))
-        .unwrap_or(1);
-    let rearranges = header_starts_pane_move(ui.input(|i| i.modifiers.ctrl), tab_panes);
+        .map(|w| {
+            let panes = w
+                .tree
+                .tabs
+                .get(tab)
+                .map(|t| layout_tree::pane_count(&t.root))
+                .unwrap_or(1);
+            (panes, w.tree.tabs.len())
+        })
+        .unwrap_or((1, 1));
+    let rearranges = header_starts_pane_move(ui.input(|i| i.modifiers.ctrl), tab_panes, tab_count);
     if rearranges {
         if drag.drag_started_by(egui::PointerButton::Primary)
-            && st.win().is_none_or(|w| w.ui.pane_drag.is_none())
+            && st
+                .win()
+                .is_none_or(|w| w.ui.pane_drag.is_none() && w.ui.tab_drag.is_none())
         {
             if let Some(w) = st.win_mut() {
                 w.ui.pane_drag = Some(PaneDrag {
@@ -343,11 +352,11 @@ pub fn show(
     }
 }
 
-/// Header primary-drag intent: rearrange panes when Ctrl is held or the
-/// tab holds more than one pane to rearrange against; a lone pane keeps
-/// the OS-window drag (there is nothing to drop against).
-pub fn header_starts_pane_move(ctrl: bool, tab_panes: usize) -> bool {
-    ctrl || tab_panes >= 2
+/// Header primary-drag intent: rearrange or migrate panes when Ctrl is held,
+/// the tab holds more than one pane, or the window has another tab to drop
+/// the lone pane into; only a lone pane in the sole tab keeps OS-window drag.
+pub fn header_starts_pane_move(ctrl: bool, tab_panes: usize, tab_count: usize) -> bool {
+    ctrl || tab_panes >= 2 || tab_count >= 2
 }
 
 /// Pane context menu (attached to the pane body by the renderer).
@@ -414,12 +423,16 @@ mod tests {
     use layout_tree::Axis;
 
     #[test]
-    fn header_drag_rearranges_with_a_sibling_or_ctrl() {
-        assert!(header_starts_pane_move(false, 2), "sibling pane -> move");
-        assert!(header_starts_pane_move(true, 1), "ctrl forces the move");
+    fn header_drag_rearranges_with_a_sibling_other_tab_or_ctrl() {
+        assert!(header_starts_pane_move(false, 2, 1), "sibling pane -> move");
         assert!(
-            !header_starts_pane_move(false, 1),
-            "lone pane keeps the window drag"
+            header_starts_pane_move(false, 1, 2),
+            "lone pane with another tab -> move"
+        );
+        assert!(header_starts_pane_move(true, 1, 1), "ctrl forces the move");
+        assert!(
+            !header_starts_pane_move(false, 1, 1),
+            "lone pane in sole tab keeps the window drag"
         );
     }
 

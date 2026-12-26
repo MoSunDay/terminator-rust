@@ -603,22 +603,24 @@ pub fn screen(ui: &mut Ui, d: &mut Data, win_rect: Rect) {
             if let Some(w) = st.win_mut() {
                 w.ui.pane_drag = None;
             }
-        } else if let Some((target, zone)) = new_target {
-            let full = rects
-                .iter()
-                .find(|(id, _)| *id == target)
-                .map(|(_, r)| grid::egui_rect(*r));
-            let src = rects
-                .iter()
-                .find(|(id, _)| *id == pd.pane)
-                .map(|(_, r)| grid::egui_rect(*r));
-            if let Some(full) = full {
-                let preview =
-                    grid::egui_rect(layout_tree::zone_rect(&grid::lt_rect(full), zone, 0.5));
-                // src stays None on a cross-tab drag (the pane is not in
-                // this tab's rects): only the target ring + preview paint.
-                dropzone::paint(&painter, pal, src, full, preview);
-                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some((target, zone)) = new_target {
+                let full = rects
+                    .iter()
+                    .find(|(id, _)| *id == target)
+                    .map(|(_, r)| grid::egui_rect(*r));
+                let src = rects
+                    .iter()
+                    .find(|(id, _)| *id == pd.pane)
+                    .map(|(_, r)| grid::egui_rect(*r));
+                if let Some(full) = full {
+                    let preview =
+                        grid::egui_rect(layout_tree::zone_rect(&grid::lt_rect(full), zone, 0.5));
+                    // src stays None on a cross-tab drag (the pane is not in
+                    // this tab's rects): only the target ring + preview paint.
+                    dropzone::paint(&painter, pal, src, full, preview);
+                }
             }
         }
     }

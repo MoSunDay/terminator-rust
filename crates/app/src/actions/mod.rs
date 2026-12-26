@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use layout_tree::{
-    close_pane, close_tab, contains_pane, move_pane_across_tabs, move_pane_to_pane, new_tab,
-    sorted_pane_ids, Axis, DropZone, PaneId,
+    close_pane, close_tab, contains_pane, min_pane_id, move_pane_across_tabs, move_pane_to_new_tab,
+    move_pane_to_pane, new_tab, pane_count, sorted_pane_ids, Axis, DropZone, PaneId,
 };
 use log::warn;
 use remote::{PaneKind, EXIT_NO_KEEPER};
@@ -248,6 +248,84 @@ pub fn do_move_pane(
             w.ui.zoom = false;
             // A cross-tab move can close the emptied source tab and orphan
             // a rename editor anchored on it.
+            prune_tab_edit(&w.tree, &mut w.ui);
+        }
+        *dirty = true;
+    }
+}
+
+/// Drop a dragged pane directly onto another tab's chip: attaches `pane`
+/// next to that tab's focused pane (splitting along `settings.split_axis`,
+/// closing the source tab if `pane` was its last one).
+pub fn do_move_pane_to_tab(st: &mut AppState, pane: PaneId, to_tab: usize, dirty: &mut bool) {
+    let wi = st.active_idx();
+    let target = st.windows.get(wi).and_then(|w| {
+        let src = w
+            .tree
+            .tabs
+            .iter()
+            .position(|t| contains_pane(&t.root, pane))?;
+        if src == to_tab {
+            return None;
+        }
+        let dst = w.tree.tabs.get(to_tab)?;
+        if contains_pane(&dst.root, dst.focused) {
+            Some(dst.focused)
+        } else {
+            min_pane_id(&dst.root)
+        }
+    });
+    let Some(target) = target else {
+        return;
+    };
+    let zone = match st.settings.split_axis {
+        Axis::Vertical => DropZone::Right,
+        Axis::Horizontal => DropZone::Bottom,
+    };
+    do_move_pane(st, to_tab, pane, target, zone, dirty);
+}
+
+/// Drop a dragged pane onto the `+` (new tab) button: detaches `pane`
+/// into a freshly appended tab and closes the source tab if it became
+/// empty. Sessions and pane meta stay attached by pane id.
+pub fn do_move_pane_to_new_tab(st: &mut AppState, pane: PaneId, dirty: &mut bool) {
+    let wi = st.active_idx();
+    let src_info = st.windows.get(wi).and_then(|w| {
+        w.tree
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| contains_pane(&t.root, pane))
+            .map(|(idx, t)| (idx, pane_count(&t.root), t.title.clone()))
+    });
+    let Some((src, src_panes, src_title)) = src_info else {
+        return;
+    };
+    let title = st
+        .panes
+        .get(&pane)
+        .and_then(|m| m.manual_title.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| (src_panes == 1 && !src_title.trim().is_empty()).then_some(src_title))
+        .unwrap_or_else(|| match st.panes.get(&pane).map(|m| &m.kind) {
+            Some(PaneKind::Remote(t)) => {
+                if t.label.is_empty() {
+                    t.host.clone()
+                } else {
+                    t.label.clone()
+                }
+            }
+            _ => "shell".to_string(),
+        });
+    let moved = st
+        .windows
+        .get_mut(wi)
+        .is_some_and(|w| move_pane_to_new_tab(&mut w.tree, src, pane, &title));
+    if moved {
+        if let Some(w) = st.windows.get_mut(wi) {
+            w.ui.zoom = false;
             prune_tab_edit(&w.tree, &mut w.ui);
         }
         *dirty = true;

@@ -9,6 +9,6 @@ mod zone;
 #[cfg(test)]
 mod tests;
 
-pub use crosstab::move_pane_across_tabs;
+pub use crosstab::{move_pane_across_tabs, move_pane_to_new_tab};
 pub use sametab::move_pane_to_pane;
 pub use zone::{zone_for, zone_rect, DropZone};

@@ -103,15 +103,19 @@ fn split_icon(p: &Painter, c: Pos2, axis: Axis, color: Color32, s: f32) {
 /// End-of-row icon buttons: new tab + explicit-axis splits. Fixed-rect
 /// cells pinned right of the chip strip (which scrolls under them):
 /// `interact()` on computed rects, the layout cursor is untouched.
+/// When `drop_new_tab` is true, a pane drag hovers the `+` cell and it
+/// paints a drop-target highlight underneath the `+` glyph.
 pub fn trailing_buttons(
     ui: &mut Ui,
     left: Pos2,
     st: &mut AppState,
     sess: &mut SessionMap,
-    pal: &Palette,
     dirty: &mut bool,
     m: &Metrics,
+    drop_new_tab: bool,
 ) {
+    let pal = colors::palette_of(&st.theme_name);
+    let pane_drag = st.win().is_some_and(|w| w.ui.pane_drag.is_some());
     let painter = ui.painter().clone();
     let icon_col = |hovered: bool| {
         to_c32(if hovered {
@@ -131,16 +135,40 @@ pub fn trailing_buttons(
     let win_id = st.win().map(|w| w.id).unwrap_or(0);
     let rect = cell(0);
     let resp = ui.interact(rect, Id::new("chrome_newtab").with(win_id), Sense::CLICK);
-    hover_fill(
-        ui,
-        rect,
-        Id::new("chrome_newtab_h").with(win_id),
-        resp.hovered(),
-        pal,
-        tokens::R_SM,
-    );
+    if drop_new_tab {
+        let hl = rect.expand(2.0 * m.s);
+        painter.rect_filled(
+            hl,
+            CornerRadius::same(tokens::R_SM),
+            to_c32(colors::mix(
+                colors::chrome_bg(pal),
+                pal.block_highlight,
+                0.22,
+            )),
+        );
+        painter.rect_stroke(
+            hl,
+            CornerRadius::same(tokens::R_SM),
+            Stroke::new(1.5 * m.s, to_c32(pal.block_highlight)),
+            StrokeKind::Inside,
+        );
+    } else {
+        hover_fill(
+            ui,
+            rect,
+            Id::new("chrome_newtab_h").with(win_id),
+            resp.hovered(),
+            pal,
+            tokens::R_SM,
+        );
+    }
     let c = rect.center();
-    let st_line = Stroke::new(1.5 * m.s, icon_col(resp.hovered()));
+    let plus_col = if drop_new_tab {
+        to_c32(pal.block_highlight)
+    } else {
+        icon_col(resp.hovered())
+    };
+    let st_line = Stroke::new(1.5 * m.s, plus_col);
     painter.line_segment(
         [pos2(c.x - 4.0 * m.s, c.y), pos2(c.x + 4.0 * m.s, c.y)],
         st_line,
@@ -149,7 +177,7 @@ pub fn trailing_buttons(
         [pos2(c.x, c.y - 4.0 * m.s), pos2(c.x, c.y + 4.0 * m.s)],
         st_line,
     );
-    if resp.clicked() {
+    if !pane_drag && resp.clicked() {
         actions::do_new_tab(st, sess, PaneKind::Local, dirty);
     }
     resp.on_hover_text("New tab (Ctrl+Shift+T)");
@@ -171,7 +199,7 @@ pub fn trailing_buttons(
         icon_col(resp.hovered()),
         m.s,
     );
-    if resp.clicked() {
+    if !pane_drag && resp.clicked() {
         actions::do_split(
             st,
             sess,
@@ -200,7 +228,7 @@ pub fn trailing_buttons(
         icon_col(resp.hovered()),
         m.s,
     );
-    if resp.clicked() {
+    if !pane_drag && resp.clicked() {
         actions::do_split(
             st,
             sess,
